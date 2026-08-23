@@ -1,19 +1,48 @@
 /* ============================================================================
-   Sustainable FSA house-style kit · county/county.js · v0.2.1
-   The FSA county composite: vintage selection, TopoJSON decode, MapLibre
+   Sustainable FSA house-style kit · county/county.js · v0.3.0
+   The FSA county composite: vintage selection, geometry decode, MapLibre
    layers, hover/selection state, and the pointer tooltip.
 
    ES module, no build step. Import it pinned to a release:
 
      import { loadCounties, addCountyLayers, vintageForYear }
-       from 'https://sustainable-fsa.com/style/v0.2.1/county/county.js';
+       from 'https://sustainable-fsa.com/style/v0.3.0/county/county.js';
 
-   REQUIRES `window.topojson` — the vendored UMD build, loaded as a CLASSIC
-   script BEFORE the app module:
+   ==========================================================================
+   TWO GEOMETRY PATHS, ONE LAYER CONTRACT
+   ==========================================================================
+   This module draws the composite from either of two sources, and everything
+   downstream of `addCountyLayers` — the six layer ids, the paint expressions,
+   the feature-state protocol, the handle's methods — is IDENTICAL on both.
+   That is the whole design: an app switches paths by choosing a loader, not by
+   learning a second API.
+
+     TopoJSON (v0.1.0+)   loadCounties(year)      → a GeoJSON source
+     Vector tiles (v0.3.0) loadCountyIndex(url)   → a PMTiles vector source
+
+   The tiled path exists because a single simplified TopoJSON cannot be both
+   small enough to boot with and detailed enough to compare boundary
+   authorities at high zoom. The tilesets are lossless at their maxzoom, and
+   they carry MANY authorities and vintages — the FSA composite, the FSA LFP
+   FOIA set, and an annual Census vintage — where `BOUNDARY_URLS` has exactly
+   two. Which tileset a given dataset should be drawn on is POLICY, and policy
+   lives in the app: this module takes a sidecar URL and asks no questions.
+
+   `BOUNDARY_URLS` and `loadCounties()` are untouched by v0.3.0. Every existing
+   consumer keeps its bytes.
+
+   ── What each path REQUIRES as a classic script, before the app module ─────
+   TopoJSON path — `window.topojson`:
 
      <script src="https://sustainable-fsa.com/style/vendor/topojson-client-3.1.0/topojson-client.min.js"></script>
 
-   The decode asserts that global and throws with that tag in the message.
+   Tiled path — `window.pmtiles`, and `connect-src` must reach the tile host:
+
+     <script src="https://sustainable-fsa.com/style/vendor/pmtiles-4.5.0/pmtiles.js"></script>
+
+   Each decode asserts only the global IT needs, and throws with that tag in
+   the message. An app that uses one path never has to load the other's
+   library.
 
    ==========================================================================
    THE DESIGN RULE: COUNTY KEYS ARE 5-CHARACTER FSA STRINGS
@@ -134,6 +163,131 @@ export function vintageForYear(year) {
   return y < VINTAGE_SWITCH_YEAR ? 'dd17' : 'dd22';
 }
 
+/* ── Vector tiles ────────────────────────────────────────────────────────────
+   The tiled path's addressing. Three things and no policy: where the sidecars
+   live, how a sidecar's relative tile reference resolves, and the one-time
+   registration of the `pmtiles://` protocol with MapLibre.
+
+   WHY THE SIDECAR IS NOT OPTIONAL. `queryRenderedFeatures()` returns only what
+   is rendered — clipped to the tile and simplified for the zoom — so vector
+   tiles cannot supply `counties.index`, `counties.names` or a county centroid.
+   The producer publishes a companion JSON carrying exactly those, and this
+   module reads it INSTEAD of geometry, not in addition to it.
+
+   WHY `tiles.url` IS RESOLVED RELATIVE TO THE SIDECAR rather than built from
+   the key. The sidecar NAMES its tileset, which is the producer's one chance to
+   rename it — to content-hash a correction, or to split a vintage — and have
+   every consumer follow with no release on either side. A consumer that
+   concatenates a key has quietly frozen the producer's filenames forever.
+
+   (Both files are served `public, max-age=3600`, deliberately NOT `immutable`:
+   the filenames are stable across rebuilds, and `immutable` under a stable
+   filename means a correction is invisible to anyone holding a copy. Nothing
+   here depends on that policy — the indirection above is what makes the app
+   indifferent to it — but do not write a comment that promises immutability.)  */
+
+const PMTILES_TAG =
+  '<script src="https://sustainable-fsa.com/style/vendor/pmtiles-4.5.0/pmtiles.js"></script>';
+
+/** Where the project's county tilesets and their sidecars are published. */
+export const TILE_BASE = 'https://data.sustainable-fsa.com/data-tiles/tiles/';
+
+/**
+ * Sidecar URLs for the two FSA boundary vintages — the tiled counterpart of
+ * `BOUNDARY_URLS`, and deliberately just as short. An app drawing only the FSA
+ * composite needs nothing else; an app drawing other authorities (the LFP FOIA
+ * set, an annual Census vintage) builds those URLs itself and hands them to
+ * `loadCountyIndex()`, because choosing them is policy this module has no
+ * business encoding.
+ */
+export const BOUNDARY_INDEX_URLS = {
+  dd17: TILE_BASE + 'fsa-counties-dd17-index.json',
+  dd22: TILE_BASE + 'fsa-counties-dd22-index.json',
+};
+
+/** The sidecar schema this module can read. */
+const COUNTY_INDEX_SCHEMA = 'sfsa-county-index/1';
+
+/**
+ * The pmtiles UMD global, or a thrown Error naming the missing tag. Read off
+ * globalThis for the same reason topojsonLib() is.
+ * @returns {any} window.pmtiles
+ */
+function pmtilesLib() {
+  const pm = (typeof globalThis !== 'undefined') ? globalThis.pmtiles : undefined;
+  if (!pm || typeof pm.Protocol !== 'function') {
+    throw new Error(
+      '[sfsa/county] window.pmtiles is not defined. Load the vendored UMD '
+      + 'build as a classic script BEFORE your app module:\n  ' + PMTILES_TAG);
+  }
+  return pm;
+}
+
+// Registered at most once per module instance. MapLibre's addProtocol is global
+// to the maplibregl instance, so ONE registration also covers the throwaway
+// offscreen map that ui/export.js builds for a PNG — which is why nothing here
+// takes a map argument. Two copies of this module would be two registrations of
+// the same scheme, which is one more reason kit URLs are pinned and consistent.
+let _protocolRegistered = false;
+
+/**
+ * Teach MapLibre the `pmtiles://` scheme. Idempotent, and safe to call before
+ * any map exists.
+ *
+ * The handler runs on the MAIN thread (MapLibre 5 moved custom protocols off
+ * the worker), so the CSP directive that governs tile fetches is `connect-src`
+ * — NOT `worker-src`. A page whose connect-src omits the tile host fails here
+ * with a network error and an empty map, not with a CSP message about workers.
+ */
+export function registerTileProtocol() {
+  if (_protocolRegistered) return;
+  const pm = pmtilesLib();
+  const gl = (typeof globalThis !== 'undefined') ? globalThis.maplibregl : undefined;
+  if (!gl || typeof gl.addProtocol !== 'function') {
+    throw new Error('[sfsa/county] window.maplibregl is not defined, or is too '
+      + 'old to have addProtocol(). The tiled path needs MapLibre GL 5.');
+  }
+  // `.tile` rather than `.tilev4`: it is the version-compatible wrapper the
+  // library exposes for exactly this call.
+  //
+  // `metadata: true` costs one extra range read of the archive's ~640-byte
+  // metadata block and buys the one safety net this module cannot build for
+  // itself: it puts `vector_layers` into the TileJSON, which makes MapLibre
+  // re-validate every layer's `source-layer` against the archive and FIRE AN
+  // ERROR naming a layer that does not exist. Without it, a source-layer the
+  // archive does not have is an empty layer and nothing else — the same
+  // silent-blank failure as a mis-keyed selection filter, which this kit has
+  // already shipped once (CHANGELOG, v0.2.1).
+  gl.addProtocol('pmtiles', new pm.Protocol({ metadata: true }).tile);
+  _protocolRegistered = true;
+}
+
+/**
+ * A resolved archive URL → the `url` a vector source wants.
+ *
+ * The source is declared with `url`, NOT with a `tiles` template, so MapLibre
+ * asks the protocol for TileJSON and the archive itself supplies `minzoom`,
+ * `maxzoom` and `bounds`. Three things follow, and all three are the reason:
+ *
+ *   · the archive is the single source of truth for its own zoom range, so a
+ *     sidecar that disagrees with its tileset cannot mis-declare it here;
+ *   · the archive's bbox becomes MapLibre's `tileBounds`, which trims tile
+ *     requests outside the composite for free;
+ *   · with `metadata: true` above, the TileJSON carries `vector_layers`, and a
+ *     wrong `source-layer` becomes a loud error instead of a blank layer.
+ *
+ * Do NOT also state minzoom/maxzoom/bounds on the source. MapLibre merges the
+ * source options OVER the TileJSON, so anything stated here would outlive a
+ * `setUrl()` to an archive with a different range — a latent wrong answer for
+ * no gain, since no tile is requested until the TileJSON resolves anyway.
+ *
+ * @param {string} archiveUrl absolute
+ * @returns {string}
+ */
+function archiveRef(archiveUrl) {
+  return 'pmtiles://' + archiveUrl;
+}
+
 /* ── Load + decode ───────────────────────────────────────────────────────── */
 
 // Per-session, per-(vintage,url). Storing PROMISES dedupes the concurrent
@@ -247,6 +401,161 @@ export async function loadCounties(yearOrVintage, { urls = BOUNDARY_URLS } = {})
   });
 }
 
+/**
+ * Decode a county index sidecar (`sfsa-county-index/1`) into the SAME shape
+ * `_decodeTopology()` returns, minus the geometry. Pure — exported
+ * (underscored) so the contract can be tested outside a browser.
+ *
+ * The sidecar is seven index-aligned parallel arrays plus a `tiles` block. It
+ * is transposed into a Map here and never kept in array form, because the
+ * `counties` array is NOT GLOBALLY SORTED: the producer appends Alaska, Hawaii
+ * and Puerto Rico after CONUS, so there is exactly one descent in the middle of
+ * it and a binary search would silently miss every id after that point.
+ *
+ * `index` values are RECORDS, not Features — `{id, county, state, bbox}` — for
+ * the honest reason that there is no client-side geometry to hand back. Every
+ * consumer of `counties.index` in this fleet either tests membership
+ * (`.has(id)`) or asks for a centroid, and `countyCentroid()` accepts a record.
+ * An app that walks a polygon needs the TopoJSON path.
+ *
+ * @param {object} json a parsed sidecar
+ * @param {{key?: string|null, baseUrl?: string|null}} [opts]
+ *        baseUrl: the URL the sidecar was fetched from. `tiles.url` is resolved
+ *        against it (see § Vector tiles) — omit it only when the sidecar
+ *        already carries an absolute reference.
+ * @returns {{vintage: string|null, key: string|null, tiled: true,
+ *            space: string, maskYear: number|null, n: number,
+ *            tiles: {url: string, minzoom: number, maxzoom: number,
+ *                    layers: {counties: string, states: string}},
+ *            bounds: number[][], index: Map<string, object>,
+ *            names: Map<string, {county: string, state: string}>,
+ *            fc: null, statesMesh: null}}
+ */
+export function _decodeIndex(json, { key = null, baseUrl = null } = {}) {
+  if (!json || json.schema !== COUNTY_INDEX_SCHEMA) {
+    throw new Error('[sfsa/county] not a county index sidecar: expected schema '
+      + JSON.stringify(COUNTY_INDEX_SCHEMA) + ', got '
+      + JSON.stringify(json && json.schema));
+  }
+  const t = json.tiles;
+  if (!t || !t.url || !t.layers || !t.layers.counties || !t.layers.states) {
+    throw new Error('[sfsa/county] sidecar has no usable `tiles` block: expected '
+      + 'url and layers.counties/.states, got ' + JSON.stringify(t));
+  }
+
+  const n = json.n;
+  const ids = json.counties;
+  const ARRAYS = ['counties', 'county_names', 'state_names', 'x0', 'y0', 'x1', 'y1'];
+  for (const a of ARRAYS) {
+    if (!Array.isArray(json[a]) || json[a].length !== n) {
+      throw new Error('[sfsa/county] sidecar array ' + a + ' is not length n='
+        + n + ' (got ' + (Array.isArray(json[a]) ? json[a].length : typeof json[a])
+        + '). The arrays are index-aligned; a ragged one would misattribute '
+        + 'every county after the short array.');
+    }
+  }
+
+  const index = new Map();
+  const names = new Map();
+  const malformed = [];
+  const duplicates = [];
+
+  for (let i = 0; i < n; i++) {
+    // String() is a no-op documenting the type, NOT a coercion from a number —
+    // the sidecar's ids are JSON strings and the design rule up top applies
+    // here exactly as it does to the topology.
+    const id = String(ids[i]);
+    if (!FSA_ID_RE.test(id)) malformed.push(id);
+    if (index.has(id)) duplicates.push(id);
+    const county = json.county_names[i];
+    const state = json.state_names[i];
+    index.set(id, {
+      id,
+      county,
+      state,
+      // [w, s, e, n], the same order featureBBox() returns, so countyCentroid()
+      // needs no second code path for the arithmetic.
+      bbox: [json.x0[i], json.y0[i], json.x1[i], json.y1[i]],
+    });
+    names.set(id, { county, state });
+  }
+
+  if (malformed.length) {
+    console.warn('[sfsa/county] ' + malformed.length + ' sidecar id(s) are not '
+      + '5-character FSA strings — joins will silently miss: '
+      + malformed.slice(0, 5).join(', '));
+  }
+  if (duplicates.length) {
+    console.warn('[sfsa/county] duplicate id(s) in the sidecar; the last record '
+      + 'wins: ' + duplicates.slice(0, 5).join(', '));
+  }
+
+  const b = json.bounds;
+  if (!Array.isArray(b) || b.length !== 4) {
+    throw new Error('[sfsa/county] sidecar bounds must be [w, s, e, n], got '
+      + JSON.stringify(b));
+  }
+
+  return {
+    // The sidecar's own word for which authority/vintage this is ('dd22',
+    // 'fsa-lfp', '2014'); `key` is the tileset name the caller asked for.
+    vintage: (json.vintage == null) ? null : String(json.vintage),
+    key,
+    tiled: true,
+    space: json.space,
+    // Census sidecars only: the coastline the geometry was actually CUT at,
+    // which is not always the vintage. Nothing else publishes it and the app
+    // has no other way to know it, so it is carried through verbatim.
+    maskYear: (json.mask_year == null) ? null : json.mask_year,
+    n,
+    tiles: {
+      url: baseUrl ? new URL(t.url, baseUrl).href : t.url,
+      minzoom: t.minzoom,
+      maxzoom: t.maxzoom,
+      layers: { counties: t.layers.counties, states: t.layers.states },
+    },
+    // Converted to MapLibre's [[w,s],[e,n]] form, matching _decodeTopology().
+    // NOT recomputed: on this path `bounds` is the producer's declaration of
+    // the space the tiles were laid out in, and a consumer that reframes to
+    // whatever geometry happened to load would defeat the point of a fixed one.
+    bounds: [[b[0], b[1]], [b[2], b[3]]],
+    index,
+    names,
+    // Absent, not empty: an app that reaches for geometry on this path should
+    // fail where it does so, not draw nothing and look fine.
+    fc: null,
+    statesMesh: null,
+  };
+}
+
+// Keyed on the sidecar URL, so two datasets that resolve to the same tileset
+// share one fetch and one decode — which is the common case when a year slider
+// moves inside a vintage.
+const _indexCache = promiseCache();
+
+/**
+ * Fetch + decode a county index sidecar, cached for the session. The tiled
+ * counterpart of `loadCounties()`.
+ *
+ * Takes a URL rather than a vintage on purpose: there are far more tilesets
+ * than there are FSA vintages, and which one a dataset belongs on is the app's
+ * decision. `BOUNDARY_INDEX_URLS` is there for the FSA composite case.
+ *
+ * @param {string} url a sidecar URL
+ * @param {{key?: string|null}} [opts] key: a label for the tileset, carried
+ *        through onto the result for an app's own bookkeeping.
+ * @returns {Promise<object>} see _decodeIndex()
+ */
+export async function loadCountyIndex(url, { key = null } = {}) {
+  if (!url) {
+    throw new Error('[sfsa/county] loadCountyIndex needs a sidecar URL.');
+  }
+  return _indexCache.cached(String(url), async () => {
+    const json = await fetchJSON(url);
+    return _decodeIndex(json, { key, baseUrl: url });
+  });
+}
+
 /* ── Geometry helpers ────────────────────────────────────────────────────── */
 
 // Non-enumerable caches: they must not ride along when the FeatureCollection is
@@ -272,6 +581,12 @@ function featureBBox(feature) {
   if (!feature) return null;
   const hit = feature[BBOX_KEY];
   if (hit) return hit;
+  // A tiled index record carries its bbox from the sidecar: there is no
+  // geometry client-side to walk, and the producer measured it on the
+  // unsimplified polygon, which is better than anything a tile could give us.
+  // (A GeoJSON Feature may legitimately carry `bbox` too, RFC 7946 §5 — using
+  // it when present is correct there as well, so this needs no guard.)
+  if (Array.isArray(feature.bbox) && feature.bbox.length === 4) return feature.bbox;
   const g = feature.geometry;
   if (!g || !g.coordinates) return null;
   let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
@@ -300,11 +615,18 @@ function featureBBox(feature) {
  * administrative polygons the bbox center lands inside or beside the shape
  * either way. Cached on the feature.
  *
- * Pass the feature from `counties.index.get(id)`, NOT one from
+ * Pass the value from `counties.index.get(id)`, NOT a feature from
  * queryRenderedFeatures() — rendered features are clipped to the tile and
  * simplified for the current zoom, so their bbox is not the county's.
  *
- * @param {object} feature
+ * BOTH PATHS ARE THE SAME NUMBER, and that is not a coincidence to be grateful
+ * for — it is why the sidecar publishes a bbox rather than a centroid. This
+ * function has always returned the mean of the feature bbox, so a record whose
+ * bbox the producer measured on the unsimplified polygon gives the identical
+ * answer, and a `?lng&lat` deep link minted on one path still lands on the
+ * other. A record from `_decodeIndex()` is accepted here for that reason.
+ *
+ * @param {object} feature a Feature, or a tiled index record
  * @returns {[number, number]|null}
  */
 export function countyCentroid(feature) {
@@ -374,8 +696,14 @@ const NO_SELECTION = '';
 /**
  * Add the county composite to a map. Call after `map.on('load')`.
  *
+ * Takes EITHER kind of loader result and produces the same six layers with the
+ * same ids and the same paint. The only externally visible difference is that
+ * feature state on a vector source is addressed with a `sourceLayer` — which
+ * is what `handle.featureRef()` is for, so a consumer never has to know.
+ *
  * @param {any} map
- * @param {object} counties the resolved value of loadCounties()
+ * @param {object} counties the resolved value of loadCounties() OR of
+ *        loadCountyIndex()
  * @param {{before?: string, sourceId?: string, noDataColor?: string}} [opts]
  *        before: insert beneath this layer id (e.g. an app's label layer).
  * @returns {object} the layer handle — see the individual methods below.
@@ -383,33 +711,96 @@ const NO_SELECTION = '';
 export function addCountyLayers(map, counties, {
   before, sourceId = 'sfsa-counties', noDataColor,
 } = {}) {
-  const stateSourceId = sourceId + '-states';
+  const tiled = !!(counties && counties.tiled);
+  const countyLayer = tiled ? counties.tiles.layers.counties : null;
+  const stateLayer = tiled ? counties.tiles.layers.states : null;
+  // On the tiled path the counties and the state mesh are two source-layers of
+  // ONE vector source, so there is no second source — and `stateSourceId`
+  // collapses onto `sourceId`, which `dispose()` below is already safe for.
+  const stateSourceId = tiled ? sourceId : sourceId + '-states';
 
-  map.addSource(sourceId, {
-    type: 'geojson',
-    data: counties.fc,
-    // promoteId lifts properties.id to feature.id so setFeatureState() and
-    // ['feature-state', …] expressions key on the 5-CHARACTER FSA STRING.
-    // Without it MapLibre assigns its own numeric ids and every join in the app
-    // is against a number that means nothing.
-    //
-    // It does NOT make ['id'] usable in a FILTER. The feature-state map keeps
-    // the string, but the tile encoder behind the filter path coerces a
-    // numeric-looking id to a NUMBER — '01001' becomes 1001, leading zero and
-    // all — so `['==', ['id'], '01001']` matches nothing and no amount of
-    // to-string recovers the zero. Every FSA id is numeric-looking, so a filter
-    // that keys on ['id'] silently never matches: the selection ring below
-    // therefore compares ['get', 'id'], the PROPERTY, which stays a string.
-    // This is guardrail 10 (AGENTS.md) enforced against MapLibre itself, which
-    // does the forbidden parseInt internally.
-    promoteId: 'id',
-  });
-  map.addSource(stateSourceId, {
-    type: 'geojson',
-    // topojson.mesh() returns a bare MultiLineString geometry; wrap it, because
-    // a geojson source's `data` is specced as a Feature or FeatureCollection.
-    data: { type: 'Feature', geometry: counties.statesMesh, properties: {} },
-  });
+  /* ── Feature-state addressing ─────────────────────────────────────────────
+     A vector source requires `sourceLayer` on EVERY feature-state call, and a
+     geojson source must not carry one. Both forms are built here once and
+     exposed on the handle so that no consumer — and no test harness — hand-
+     rolls the object and gets it right on only one of the two paths.
+
+     AND IT DOES NOT THROW. All three call sites in MapLibre 5.18 read
+
+       : this.fire(new t.k(new Error("The sourceLayer parameter must be
+                                     provided for vector source types.")));
+
+     and then the statement ends. `Evented.fire` finishes with
+     `else t instanceof gt && console.error(t.error)`, so an app with no
+     'error' listener gets a console line and a NO-OP, an app WITH one gets
+     silence, and getFeatureState() returns undefined either way. The visible
+     result of forgetting `sourceLayer` is therefore a completely grey
+     choropleth — every county falling through to --no-data — with no
+     exception anywhere to catch. That is the same shape as the v0.2.1
+     selection-ring bug, which is why this is a helper and a gate rather than a
+     comment.  */
+  const sourceRef = tiled
+    ? { source: sourceId, sourceLayer: countyLayer }
+    : { source: sourceId };
+  const featureRef = (id) => (tiled
+    ? { source: sourceId, sourceLayer: countyLayer, id: String(id) }
+    : { source: sourceId, id: String(id) });
+
+  // `source-layer` is mandatory over a vector source and forbidden over a
+  // geojson one, so every layer spec below spreads this. `{...null}` is `{}`.
+  const on = (layerName) => (tiled ? { 'source-layer': layerName } : null);
+
+  if (tiled) {
+    registerTileProtocol();
+    map.addSource(sourceId, {
+      type: 'vector',
+      // `url`, and no minzoom/maxzoom/bounds beside it — see archiveRef().
+      url: archiveRef(counties.tiles.url),
+      // promoteId lifts properties.id to feature.id so setFeatureState() and
+      // ['feature-state', …] expressions key on the 5-CHARACTER FSA STRING.
+      // MVT features carry NO id of their own here — the producer deliberately
+      // keeps the id a string PROPERTY, because MVT feature ids are uint64 and
+      // '01001' would arrive as 1001 — so without this there is nothing to key
+      // on at all. Object form, not the bare string: the states source-layer
+      // has no properties, and naming the layer says which one is meant.
+      //
+      // The sidecar's minzoom/maxzoom are still read (into `counties.tiles`)
+      // and its `extent` is deliberately NOT: MapLibre reads each tile's
+      // extent from the MVT layer header, so a sidecar that misreports it —
+      // and this family does, claiming 8192 where z0-z14 are 4096 — cannot
+      // affect rendering. Nothing here should ever wire that field up.
+      promoteId: { [countyLayer]: 'id' },
+    });
+  } else {
+    map.addSource(sourceId, {
+      type: 'geojson',
+      data: counties.fc,
+      // promoteId lifts properties.id to feature.id so setFeatureState() and
+      // ['feature-state', …] expressions key on the 5-CHARACTER FSA STRING.
+      // Without it MapLibre assigns its own numeric ids and every join in the
+      // app is against a number that means nothing.
+      promoteId: 'id',
+    });
+    map.addSource(stateSourceId, {
+      type: 'geojson',
+      // topojson.mesh() returns a bare MultiLineString geometry; wrap it,
+      // because a geojson source's `data` is specced as a Feature or
+      // FeatureCollection.
+      data: { type: 'Feature', geometry: counties.statesMesh, properties: {} },
+    });
+  }
+
+  // WHY THE SELECTION FILTERS BELOW COMPARE ['get', 'id'] AND NOT ['id'],
+  // on BOTH paths. promoteId does not make ['id'] usable in a FILTER: the
+  // feature-state map keeps the string, but the tile encoder behind the filter
+  // path coerces a numeric-looking id to a NUMBER — '01001' becomes 1001,
+  // leading zero and all — so `['==', ['id'], '01001']` matches nothing, and
+  // `['to-string', ['id']]` does not recover it either ('1001' is not '01001').
+  // Every FSA id is numeric-looking, so a filter keyed on ['id'] silently never
+  // matches ANY selection. This cost v0.2.1 a release; see CHANGELOG.md. The
+  // fix is to compare the PROPERTY, which is a string in the TopoJSON and a
+  // string in the MVT. Guardrail 10 (AGENTS.md), enforced against MapLibre
+  // itself, which does the forbidden parseInt internally.
 
   // Every paint value below that comes from a token is re-resolved by
   // applyThemePaints(). GL paints cannot read CSS custom properties.
@@ -417,6 +808,7 @@ export function addCountyLayers(map, counties, {
     id: LAYER.fill,
     type: 'fill',
     source: sourceId,
+    ...on(countyLayer),
     paint: { 'fill-color': fillColorExpr(noDataColor) },
   }, before);
 
@@ -424,6 +816,7 @@ export function addCountyLayers(map, counties, {
     id: LAYER.line,
     type: 'line',
     source: sourceId,
+    ...on(countyLayer),
     paint: countyLinePaint(),
   }, before);
 
@@ -431,6 +824,7 @@ export function addCountyLayers(map, counties, {
     id: LAYER.hover,
     type: 'line',
     source: sourceId,
+    ...on(countyLayer),
     paint: hoverPaint(),
   }, before);
 
@@ -438,6 +832,7 @@ export function addCountyLayers(map, counties, {
     id: LAYER.stateLine,
     type: 'line',
     source: stateSourceId,
+    ...on(stateLayer),
     layout: { 'line-join': 'round', 'line-cap': 'round' },
     paint: statePaint(),
   }, before);
@@ -450,6 +845,7 @@ export function addCountyLayers(map, counties, {
     id: LAYER.selectedCasing,
     type: 'line',
     source: sourceId,
+    ...on(countyLayer),
     filter: ['==', ['get', 'id'], NO_SELECTION],
     paint: casingPaint(),
   }, before);
@@ -458,6 +854,7 @@ export function addCountyLayers(map, counties, {
     id: LAYER.selected,
     type: 'line',
     source: sourceId,
+    ...on(countyLayer),
     filter: ['==', ['get', 'id'], NO_SELECTION],
     paint: ringPaint(),
   }, before);
@@ -532,23 +929,59 @@ export function addCountyLayers(map, counties, {
     // One wipe, then one set per entry. Clearing per-id instead would mean a
     // removeFeatureState call for every county that dropped out of the data
     // between renders — and the app does not know which those are.
-    map.removeFeatureState({ source: sourceId });
+    map.removeFeatureState(sourceRef);
     for (const [id, color] of entries(colors)) {
       if (color == null) continue;           // let it fall through to --no-data
-      map.setFeatureState({ source: sourceId, id: String(id) }, { color });
+      map.setFeatureState(featureRef(id), { color });
     }
     // The wipe above takes `hover` with it — it is feature state too. Re-apply
     // it, or the county under the cursor loses its halo on every recolor.
-    if (hoverId) map.setFeatureState({ source: sourceId, id: hoverId }, { hover: true });
+    if (hoverId) map.setFeatureState(featureRef(hoverId), { hover: true });
   }
 
   const handle = {
     counties,
     sourceId,
     stateSourceId,
+    /** Which geometry path this handle owns. */
+    tiled,
+    /** Source-layer names, or nulls on the geojson path. */
+    sourceLayers: Object.freeze({ counties: countyLayer, states: stateLayer }),
+    /**
+     * The layer ids BY ROLE, so an app inserting its own layer can anchor to
+     * one by name instead of hardcoding a string: an overlay that belongs under
+     * the selection ring goes in with
+     * `map.addLayer(spec, handle.layers.selectedCasing)`.
+     */
+    layers: Object.freeze({ ...LAYER }),
     // Draw order, bottom to top.
     layerIds: [LAYER.fill, LAYER.line, LAYER.hover, LAYER.stateLine,
       LAYER.selectedCasing, LAYER.selected],
+
+    /**
+     * The `{source, [sourceLayer], id}` object MapLibre's feature-state calls
+     * want, built for whichever path this handle owns.
+     *
+     * USE THIS RATHER THAN BUILDING ONE. A vector source needs `sourceLayer`
+     * and a geojson source must not have it, so a hand-rolled object is
+     * correct on exactly one path — and on the other it does not throw. It
+     * fires an error event and no-ops, so the whole choropleth silently goes
+     * grey and getFeatureState() returns undefined. A verification harness
+     * that reads feature state directly is the likeliest place for that to
+     * hide, because "every county is undefined" reads as "nothing painted
+     * yet".
+     *
+     * @param {string} id a 5-character FSA county id
+     * @returns {{source: string, sourceLayer?: string, id: string}}
+     */
+    featureRef,
+
+    /**
+     * The same, without an id: what `removeFeatureState()` wants to wipe this
+     * handle's whole county layer.
+     * @returns {{source: string, sourceLayer?: string}}
+     */
+    sourceRef() { return sourceRef; },
 
     /**
      * Paint the choropleth. Coalesced to one flush per animation frame — a
@@ -575,27 +1008,53 @@ export function addCountyLayers(map, counties, {
     },
 
     /**
-     * Swap to another vintage's geometry in place — the ONLY sanctioned way to
-     * change vintage.
+     * Swap to other geometry in place — the ONLY sanctioned way to change
+     * vintage, or, on the tiled path, to change authority.
      *
-     * setData() does NOT clear feature-state, and state is keyed by id: the
-     * eight footprints that changed between dd17 and dd22 keep the OLD
-     * vintage's color, and the last hovered county keeps its halo forever.
-     * So: removeFeatureState FIRST, then setData, then let the app recolor.
+     * Neither setData() nor setUrl() clears feature-state, and state is keyed
+     * by id: the eight footprints that changed between dd17 and dd22 would keep
+     * the OLD vintage's color, and the last hovered county would keep its halo
+     * forever. So: removeFeatureState FIRST, then re-point the source, then let
+     * the app recolor.
      *
-     * @param {object} counties2 another loadCounties() result
+     * @param {object} counties2 another result from the SAME loader — a
+     *        loadCounties() result on the geojson path, a loadCountyIndex() one
+     *        on the tiled path. Crossing between them is refused: the source
+     *        type is fixed when it is created, and a setData() against a vector
+     *        source (or the reverse) fails in MapLibre's internals with nothing
+     *        on screen to say why.
      */
     swapVintage(counties2) {
-      map.removeFeatureState({ source: sourceId });
+      const nextTiled = !!(counties2 && counties2.tiled);
+      if (nextTiled !== tiled) {
+        throw new Error('[sfsa/county] swapVintage cannot cross geometry paths: '
+          + 'this handle owns a ' + (tiled ? 'vector-tile' : 'geojson')
+          + ' source and was handed a ' + (nextTiled ? 'tiled' : 'TopoJSON')
+          + ' result. Dispose the handle and call addCountyLayers() again.');
+      }
+
+      map.removeFeatureState(sourceRef);
       hoverId = null;
       pendingColors = null;
       if (raf) { cancelRAF(raf); raf = 0; }
 
       handle.counties = counties2;
-      map.getSource(sourceId).setData(counties2.fc);
-      map.getSource(stateSourceId).setData({
-        type: 'Feature', geometry: counties2.statesMesh, properties: {},
-      });
+      if (tiled) {
+        // setUrl(), not setTiles(): the source was declared with `url`, and
+        // loadTileJson prefers `url` whenever it is present — so setTiles()
+        // would leave a source whose template came from one archive and whose
+        // zoom range came from another. setUrl() aborts any TileJSON request
+        // already in flight, re-resolves through the protocol, and calls
+        // TileManager.clearTiles(), which drops the in-view tiles AND the
+        // out-of-view cache. One call re-points both source-layers, because
+        // they are two layers of one archive.
+        map.getSource(sourceId).setUrl(archiveRef(counties2.tiles.url));
+      } else {
+        map.getSource(sourceId).setData(counties2.fc);
+        map.getSource(stateSourceId).setData({
+          type: 'Feature', geometry: counties2.statesMesh, properties: {},
+        });
+      }
 
       // A county that does not exist in the new vintage cannot stay selected —
       // its ring would hang over whatever polygon now covers that ground.
@@ -606,9 +1065,9 @@ export function addCountyLayers(map, counties, {
     setHover(id) {
       const next = (id == null) ? null : String(id);
       if (next === hoverId) return;
-      if (hoverId) map.setFeatureState({ source: sourceId, id: hoverId }, { hover: false });
+      if (hoverId) map.setFeatureState(featureRef(hoverId), { hover: false });
       hoverId = next;
-      if (hoverId) map.setFeatureState({ source: sourceId, id: hoverId }, { hover: true });
+      if (hoverId) map.setFeatureState(featureRef(hoverId), { hover: true });
     },
 
     /** @returns {string|null} */
@@ -663,6 +1122,9 @@ export function addCountyLayers(map, counties, {
         if (map.getLayer(id)) map.removeLayer(id);
       }
       if (map.getSource(sourceId)) map.removeSource(sourceId);
+      // On the tiled path stateSourceId IS sourceId, so the guard above has
+      // already taken it and this is a no-op. Deliberately not branched: the
+      // guard is the branch.
       if (map.getSource(stateSourceId)) map.removeSource(stateSourceId);
     },
   };
