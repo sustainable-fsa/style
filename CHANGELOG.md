@@ -10,6 +10,51 @@ Releases are immutable directories: `vX.Y.Z/` is a byte-copy snapshot with a
 `MANIFEST.sha256`, re-verified by CI on every run. A bad release gets a new
 patch version, never an edit.
 
+## [0.3.1] — 2026-08-23
+
+One fix, on the tiled county path: **an aborted tile request is silent again.**
+No API, selector, token or default changed, so this is a drop-in bump from
+0.3.0 — and a necessary one for any consumer with a console-clean gate.
+
+### Fixed
+
+- **Cancelling a tile request no longer reaches the console as an error.**
+  MapLibre aborts requests it no longer wants, and it is right to: a camera
+  move, a `setUrl()` (which calls `clearTiles()`), or removing a map all cancel
+  whatever is in flight. Cancelling a fetch for geometry nobody wants is
+  correct behaviour and has to be silent.
+
+  It was not. MapLibre decides whether a rejection was an abort with exactly one
+  test — `function at(t) { return t.name === "AbortError" }` — and an aborted
+  `fetch()` does not always reject with that name. When the abort lands at the
+  network layer rather than through the signal, Chrome rejects with
+  `TypeError: Failed to fetch` (`net::ERR_ABORTED` in the request log). Name
+  `"TypeError"`, so MapLibre fired an `ErrorEvent`, and with no `'error'`
+  listener that is a `console.error` reading, unhelpfully, just **`Error`**.
+
+  Two real consequences. A consumer with a console-clean gate failed it on
+  ordinary map interaction — this was found as an intermittent
+  `console clean · export run` failure in lfp-explorer's harness, against an app
+  that was working perfectly, and it took a `requestfailed` listener to see that
+  the "error" was an `ERR_ABORTED` on a range request. And a consumer *without*
+  such a gate got noise that would hide the tile failures that do matter.
+
+  `registerTileProtocol()` now wraps the protocol handler: if the abort
+  controller really was aborted, the rejection is re-thrown as an
+  `AbortError` — the language MapLibre understands. **Anything else is re-thrown
+  untouched.** A 404, a CORS refusal or a genuine network drop still surfaces,
+  which is the point of not simply swallowing rejections there.
+
+### Gates
+
+`tools/check-tiled.mjs` grows four assertions and now runs 53. Three drive the
+cancellation paths that actually occur — re-pointing a source three times while
+tiles are in flight, and removing a map with tiles outstanding, both of which
+must be silent — and the fourth is the **negative control**: a source pointed at
+an archive that does not exist must still report. Without that one, "silent" and
+"swallowed" would be indistinguishable, and the deliberate 404 it provokes is
+named in the console-clean check rather than dodged by not testing for it.
+
 ## [0.3.0] — 2026-08-22
 
 The county module can now draw its counties from **PMTiles vector tiles**

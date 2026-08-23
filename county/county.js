@@ -1,12 +1,12 @@
 /* ============================================================================
-   Sustainable FSA house-style kit · county/county.js · v0.3.0
+   Sustainable FSA house-style kit · county/county.js · v0.3.1
    The FSA county composite: vintage selection, geometry decode, MapLibre
    layers, hover/selection state, and the pointer tooltip.
 
    ES module, no build step. Import it pinned to a release:
 
      import { loadCounties, addCountyLayers, vintageForYear }
-       from 'https://sustainable-fsa.com/style/v0.3.0/county/county.js';
+       from 'https://sustainable-fsa.com/style/v0.3.1/county/county.js';
 
    ==========================================================================
    TWO GEOMETRY PATHS, ONE LAYER CONTRACT
@@ -258,7 +258,42 @@ export function registerTileProtocol() {
   // archive does not have is an empty layer and nothing else — the same
   // silent-blank failure as a mis-keyed selection filter, which this kit has
   // already shipped once (CHANGELOG, v0.2.1).
-  gl.addProtocol('pmtiles', new pm.Protocol({ metadata: true }).tile);
+  const tile = new pm.Protocol({ metadata: true }).tile;
+
+  /* ── WHY THE HANDLER IS WRAPPED ─────────────────────────────────────────────
+     MapLibre aborts tile requests it no longer wants, and it is RIGHT to: a
+     camera move, a `setUrl()` (which calls clearTiles()), or removing a map all
+     cancel whatever is in flight. Cancelling a fetch for geometry nobody wants
+     is correct behaviour and must be silent.
+
+     It is not silent. MapLibre decides whether a rejection was an abort with
+     exactly one test —
+
+         function at(t) { return t.name === "AbortError" }
+
+     — and an aborted `fetch()` does not always reject with that name. When the
+     abort lands at the network layer rather than through the signal, Chrome
+     rejects with `TypeError: Failed to fetch` (`net::ERR_ABORTED` in the
+     request log). Name "TypeError", so MapLibre fires an ErrorEvent, and with
+     no 'error' listener that is a `console.error` reading, unhelpfully, just
+     "Error".
+
+     Consequences, both real: a consumer with a console-clean gate fails it on
+     ordinary map interaction, and a consumer WITHOUT one gets noise that hides
+     the tile failures that do matter. So: if the controller really was aborted,
+     say so in the language MapLibre understands. Anything else is re-thrown
+     untouched — a 404, a CORS refusal or a genuine network drop still surfaces,
+     which is the whole point of not simply swallowing rejections here. */
+  gl.addProtocol('pmtiles', (params, abortController) => Promise.resolve()
+    .then(() => tile(params, abortController))
+    .catch((err) => {
+      const aborted = !!(abortController && abortController.signal
+        && abortController.signal.aborted);
+      if (!aborted || (err && err.name === 'AbortError')) throw err;
+      const e = new Error('pmtiles request aborted');
+      e.name = 'AbortError';
+      throw e;
+    }));
   _protocolRegistered = true;
 }
 
