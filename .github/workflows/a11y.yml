@@ -1,4 +1,5 @@
-# Axe accessibility audit of demo/ in both themes at two viewports.
+# Axe accessibility audit of demo/ in both themes at two viewports, plus the
+# vector-tile county gate — the two things in this repo that need a browser.
 #
 # A serious/critical violation here is a HARD STOP, not a flake to re-run
 # (AGENTS.md §6). The demo exercises every shipped component, so this run is as
@@ -44,3 +45,25 @@ jobs:
       # depend on it.
       - name: Run axe over demo/ (light + high-contrast, 1440px + 390px)
         run: node tools/a11y-audit.mjs
+
+      # The vector-tile county path (county/county.js § Vector tiles). It lives
+      # in THIS workflow rather than ci.yml for one reason: it needs a browser
+      # with a WebGL context, and this is the workflow that has one. ci.yml is
+      # deliberately node-only.
+      #
+      # Unlike the axe run above, this one GATES on the map having drawn — and it
+      # has to, because every way the tiled path can be wrong renders a map that
+      # looks plausible. A missing sourceLayer does not throw; MapLibre fires an
+      # error event and no-ops, so the choropleth is simply never painted and a
+      # screenshot of that is a legal-looking grey map. So the check reads
+      # feature state back off the GPU-side tiles, counts rendered features on
+      # the selection layers, and asserts the two traps (a hand-rolled
+      # feature-state ref answers undefined; a wrong source-layer is loud) as
+      # negative controls.
+      #
+      # It talks to the live tile origin on purpose: those archives are a
+      # runtime contract of every consumer of this path, and a run that stubbed
+      # them would gate a different module. An outage there fails this job,
+      # which is the correct signal.
+      - name: Vector-tile county path (renders, paints, rings, swaps)
+        run: node tools/check-tiled.mjs
