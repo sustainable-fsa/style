@@ -31,12 +31,13 @@ import {
   showToast, urlParams, viewport,
 } from '../core/core.js';
 import {
-  COMPOSITE_BOUNDS, addFitControl, addNavigation, cameraParamsIfDefault,
-  createCompositeMap, fitDefault, installZoomFloor, resolveToken,
+  COMPOSITE_BOUNDS, MAX_BOUNDS_PAD_DEG, addFitControl, addNavigation,
+  cameraParamsIfDefault, createCompositeMap, fitDefault, installZoomFloor,
+  padBounds, resolveToken,
 } from '../map/map.js';
 import {
-  BOUNDARY_URLS, addCountyLayers, countyCentroid, initCountyTooltip,
-  loadCounties, searchItems, vintageForYear,
+  BOUNDARY_INDEX_URLS, BOUNDARY_URLS, addCountyLayers, countyCentroid,
+  initCountyTooltip, loadCounties, loadCountyIndex, searchItems, vintageForYear,
 } from '../county/county.js';
 import { initDetailCard } from '../ui/card.js';
 import { initDrawer } from '../ui/drawer.js';
@@ -141,6 +142,14 @@ let fillMode = FILL_MODES.includes(urlFill) ? urlFill : 'groups';
 const urlVintage = getParamLower('vintage', params);
 let vintageMode = VINTAGE_MODES.includes(urlVintage) ? urlVintage : 'auto';
 
+/* WHICH OF county.js's TWO GEOMETRY PATHS to draw. Both produce the same six
+   layers with the same ids and the same paint, so nothing on the map says which
+   one is running — this control is the only way to tell, and the only coverage
+   this demo gives the tiled path (AGENTS.md §8). */
+const GEOMETRY_MODES = ['topojson', 'pmtiles'];
+const urlGeometry = (urlParams().get('geometry') || '').toLowerCase();
+let geometryMode = GEOMETRY_MODES.includes(urlGeometry) ? urlGeometry : 'topojson';
+
 const rawYear = params.get('year');
 let year = (/^\d{4}$/.test(rawYear || '') && Number(rawYear) >= YEAR_MIN && Number(rawYear) <= YEAR_MAX)
   ? Number(rawYear) : DEFAULT_YEAR;
@@ -165,9 +174,13 @@ const KBD_ON = getParamLower('kbd', params) !== 'off';
 let map = null;
 let fitCtl = null;
 let zoomFloor = null;
-let counties = null;      // the loadCounties() result
+let counties = null;      // the loadCounties() / loadCountyIndex() result
 let handle = null;        // the addCountyLayers() handle
+// Held now that a TRANSPORT change tears the composite down: the tooltip closes
+// over the old handle, so leaving it attached would query layers that are gone.
+let tooltip = null;       // the initCountyTooltip() handle
 let vintage = null;       // 'dd17' | 'dd22'
+let transport = null;     // 'topojson' | 'pmtiles' — which path drew `counties`
 let selectedId = null;
 let lastColors = new Map();
 let fitOpts = { padding: 24, animate: false };
@@ -203,6 +216,7 @@ function pushState() {
   if (year !== DEFAULT_YEAR) p.year = String(year);
   if (fillMode !== 'groups') p.fill = fillMode;
   if (vintageMode !== 'auto') p.vintage = vintageMode;
+  if (geometryMode !== 'topojson') p.geometry = geometryMode;
   if (selectedId) p.county = selectedId;
   if (!KBD_ON) p.kbd = 'off';
   if (map) Object.assign(p, cameraParamsIfDefault(map, { bounds: currentBounds(), fitOpts }));
@@ -575,6 +589,15 @@ vintageSelect.addEventListener('change', () => {
   pushState();
 });
 
+const geometrySelect = $('demo-geometry');
+geometrySelect.value = geometryMode;
+geometrySelect.addEventListener('change', () => {
+  geometryMode = GEOMETRY_MODES.includes(geometrySelect.value)
+    ? geometrySelect.value : 'topojson';
+  loadVintage();
+  pushState();
+});
+
 const segButtons = Array.from(document.querySelectorAll('[data-fill]'));
 function syncSegs() {
   segButtons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.fill === fillMode)));
@@ -636,7 +659,9 @@ function colorsForCurrentFill() {
   const colors = new Map();
   if (!counties) return colors;
   if (fillMode !== 'none') {
-    counties.index.forEach((feature, id) => {
+    // The VALUE is a Feature on the TopoJSON path and a sidecar record on the
+    // tiled one. Unused either way — only the key matters here.
+    counties.index.forEach((record, id) => {
       colors.set(id, fillMode === 'single' ? GROUP_FILLS[0].color : GROUP_FILLS[groupIndex(id)].color);
     });
   }
@@ -660,11 +685,12 @@ function updateSummary(unmatched = lastUnmatched) {
   // reflects the current render (HOUSE-STYLE §5.2). The on-demand full table
   // is the app's obligation — this gallery has no data worth tabulating.
   $('sr-summary').textContent =
-    `${n} counties drawn on ${vintage} boundaries for program year ${year}, `
+    `${n} counties drawn on ${vintage} boundaries via ${transport} `
+    + `for program year ${year}, `
     + `in ${groups} colour group${groups === 1 ? '' : 's'}. `
     + `Ids in the demo data with no polygon in this vintage: ${missing}.`;
   $('map-note').textContent =
-    `${n} counties · ${vintage} · program year ${year} · fill: ${fillMode} · `
+    `${n} counties · ${vintage} · ${transport} · program year ${year} · fill: ${fillMode} · `
     + `unmatched ids: ${missing}`;
 }
 
@@ -709,16 +735,25 @@ function openCounty(id, { fly = false, focus = true } = {}) {
 async function loadVintage() {
   if (!map) return;
   const want = (vintageMode === 'auto') ? vintageForYear(year) : vintageMode;
-  if (want === vintage) return;
+  const wantTransport = geometryMode;
+  if (want === vintage && wantTransport === transport) return;
+  // A TRANSPORT change cannot go through swapVintage() — it refuses to cross,
+  // because a layer's source type and its source-layer are both fixed when the
+  // source is created. The honest cost is a teardown and a re-add.
+  const changingTransport = handle && wantTransport !== transport;
   const token = ++loadToken;
-  $('map-note').textContent = `Loading ${want} boundaries…`;
+  $('map-note').textContent = `Loading ${want} boundaries (${wantTransport})…`;
 
   let next;
   try {
-    next = await loadCounties(want);
+    next = (wantTransport === 'pmtiles')
+      ? await loadCountyIndex(BOUNDARY_INDEX_URLS[want], { key: want })
+      : await loadCounties(want);
   } catch (err) {
     if (token !== loadToken) return;
-    degrade(`The ${want} boundary archive could not be reached (${BOUNDARY_URLS[want]}). `
+    const where = (wantTransport === 'pmtiles')
+      ? BOUNDARY_INDEX_URLS[want] : BOUNDARY_URLS[want];
+    degrade(`The ${want} boundary geometry could not be reached (${where}). `
       + 'Everything above still works — the map is the only part of this page that needs '
       + 'the network.', err);
     return;
@@ -727,10 +762,17 @@ async function loadVintage() {
 
   counties = next;
   vintage = want;
+  transport = wantTransport;
+
+  if (changingTransport) {
+    handle.dispose();
+    handle = null;
+    if (tooltip) { tooltip.dispose(); tooltip = null; }
+  }
 
   if (!handle) {
     handle = addCountyLayers(map, counties);
-    initCountyTooltip(map, handle, {
+    tooltip = initCountyTooltip(map, handle, {
       render: (feature, id) => {
         const name = counties.names.get(id);
         return {
@@ -757,6 +799,13 @@ async function loadVintage() {
   // it framed the extent they just left behind.
   if (fitCtl) fitCtl.setBounds(counties.bounds);
   if (zoomFloor) zoomFloor.refresh(counties.bounds);
+  // AND RE-CAGE. createCompositeMap() installed maxBounds around whatever
+  // extent it was given at boot, and nothing above touches it — there is no
+  // setBounds() for the cage. While every extent is the same shape (dd17 and
+  // dd22 are) that omission is invisible; the moment a composite arrives in a
+  // different coordinate space, as the tiled one does, the cage is around the
+  // wrong region entirely and nothing on screen says so.
+  map.setMaxBounds(padBounds(counties.bounds, MAX_BOUNDS_PAD_DEG));
 
   // Re-frame on the decoded geometry — unless the reader arrived with a camera
   // in the URL, which they chose and we don't get to overrule. Without this the
@@ -769,7 +818,8 @@ async function loadVintage() {
 
   searchBox.refresh(searchItems(counties));
   $('search-result').textContent =
-    `Search now covers ${counties.index.size} ${vintage} counties (the fixture list is gone).`;
+    `Search now covers ${counties.index.size} ${vintage} counties from the `
+    + `${transport} path (the fixture list is gone).`;
   paint();
 
   if (pendingCounty) {

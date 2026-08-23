@@ -1,5 +1,5 @@
 /* ============================================================================
-   Sustainable FSA house-style kit · ui/export.js · v0.2.1
+   Sustainable FSA house-style kit · ui/export.js · v0.3.0
    Branded PNG export: render the map off-screen at poster resolution, then
    compose the house chrome (header, credit line, both logos, the app's legend)
    around it on a canvas.
@@ -9,7 +9,7 @@
    composeBranded() works on any canvas.
 
      import { captureCompositeMap, composeBranded }
-       from 'https://sustainable-fsa.com/style/v0.2.1/ui/export.js';
+       from 'https://sustainable-fsa.com/style/v0.3.0/ui/export.js';
 
      const { canvas, dispose } = await captureCompositeMap({
        bounds: conusBounds,
@@ -41,9 +41,21 @@ import { kitUrl, getTheme } from '../core/core.js';
 /* ── Off-screen capture ──────────────────────────────────────────────────── */
 
 /** How long to wait for the throwaway map to go idle before shipping what it
-    has. These maps draw GeoJSON with no basemap and no tile server, so idle
-    normally arrives in well under a second; the ceiling exists so a headless
-    export job fails loudly-but-completes instead of hanging forever. */
+    has. The ceiling exists so a headless export job completes instead of
+    hanging forever.
+
+    THIS DEFAULT WAS SET FOR A GEOJSON COMPOSITE, where idle arrives in well
+    under a second because there is no basemap and nothing to fetch. A caller
+    whose composite draws from VECTOR TILES (county.js § Vector tiles) is
+    waiting on network range requests instead, and should raise it through
+    `idleTimeoutMs` — MapLibre's `idle` genuinely waits for tiles, so the wait
+    is the only thing standing between the poster and a half-drawn map.
+
+    And note what a timeout IS: not an error, but a picture that may be
+    incomplete. It is reported through `timedOut` on the result rather than
+    thrown, because only the caller knows whether a partial poster is worse
+    than none — but a caller that ignores it has no way to tell a good export
+    from a bad one, so DO check it. */
 const IDLE_TIMEOUT_MS = 20000;
 
 /** Fraction of the shorter side left as padding around the fitted bounds. */
@@ -62,11 +74,18 @@ const FIT_PADDING = 24;
  * @param {(map: object) => (void|Promise<void>)} [opts.build]  add the app's
  *        sources, layers, and feature-states. Awaited before the idle wait, so
  *        an async fetch inside it is fine.
- * @returns {Promise<{canvas: HTMLCanvasElement, dispose: () => void}>}
+ * @param {number} [opts.idleTimeoutMs=20000]  how long to wait for the map to
+ *        settle. Raise it for a composite drawn from vector tiles — see the
+ *        constant's note.
+ * @returns {Promise<{canvas: HTMLCanvasElement, dispose: () => void,
+ *                    timedOut: boolean}>}
  *          `canvas` is a DETACHED copy — safe to keep after dispose().
+ *          `timedOut` is true when the map never went idle, which means the
+ *          canvas may be a partially drawn composite. Check it.
  */
 export async function captureCompositeMap({
   bounds, width = 1600, height = 1000, pixelRatio = 2, background, build,
+  idleTimeoutMs = IDLE_TIMEOUT_MS,
 } = {}) {
   const gl = typeof window !== 'undefined' ? window.maplibregl : null;
   if (!gl || typeof gl.Map !== 'function') {
@@ -131,7 +150,7 @@ export async function captureCompositeMap({
     // even for the degenerate export (no bounds, no build) where nothing the
     // caller did invalidated the frame.
     map.triggerRepaint();
-    await idle(map);
+    const timedOut = await idle(map, idleTimeoutMs);
 
     // Copy the GL canvas into a plain 2D canvas so the caller's pixels
     // outlive map.remove() — otherwise dispose() would have to wait for the
@@ -141,7 +160,7 @@ export async function captureCompositeMap({
     out.width = src.width;
     out.height = src.height;
     out.getContext('2d').drawImage(src, 0, 0);
-    return { canvas: out, dispose };
+    return { canvas: out, dispose, timedOut };
   } catch (err) {
     dispose();
     throw err;
@@ -152,7 +171,14 @@ function once(map, event) {
   return new Promise((resolve) => map.once(event, resolve));
 }
 
-function idle(map) {
+/**
+ * Resolve when the map settles, or when the ceiling is reached.
+ * @param {object} map
+ * @param {number} ms
+ * @returns {Promise<boolean>} true if it TIMED OUT — i.e. the frame may be
+ *          incomplete. Returned rather than thrown; see IDLE_TIMEOUT_MS.
+ */
+function idle(map, ms) {
   return new Promise((resolve) => {
     let done = false;
     const finish = (timedOut) => {
@@ -161,11 +187,12 @@ function idle(map) {
       clearTimeout(timer);
       if (timedOut) {
         console.warn('[sfsa] captureCompositeMap: map never went idle in ' +
-          IDLE_TIMEOUT_MS + 'ms — exporting the frame as drawn.');
+          ms + 'ms — exporting the frame as drawn. If this composite draws '
+          + 'from vector tiles, raise idleTimeoutMs.');
       }
-      resolve();
+      resolve(timedOut);
     };
-    const timer = setTimeout(() => finish(true), IDLE_TIMEOUT_MS);
+    const timer = setTimeout(() => finish(true), ms);
     map.once('idle', () => finish(false));
   });
 }

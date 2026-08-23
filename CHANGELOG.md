@@ -10,6 +10,144 @@ Releases are immutable directories: `vX.Y.Z/` is a byte-copy snapshot with a
 `MANIFEST.sha256`, re-verified by CI on every run. A bad release gets a new
 patch version, never an edit.
 
+## [0.3.0] — 2026-08-22
+
+The county module can now draw its counties from **PMTiles vector tiles**
+instead of TopoJSON. Purely additive: `loadCounties()` takes the same argument
+and returns the same shape, `addCountyLayers()` adds the same six layers with
+the same ids and the same paint expressions, and **an app that changes nothing
+renders exactly what it rendered on 0.2.1.** The tiled path is reached only by
+asking for it, through `loadCountyIndex()`.
+
+Why it exists: a single simplified TopoJSON cannot be both small enough to boot
+with and detailed enough to compare boundary authorities at high zoom — and it
+cannot express more than one authority at all. There are now three that matter
+(the FSA composite, the FSA LFP determination boundaries, and eighteen annual
+Census vintages), and which one a dataset belongs on is *policy*. So this module
+takes a sidecar URL and asks no questions: `BOUNDARY_INDEX_URLS` carries the two
+FSA vintages and nothing else, because "the vintage follows the program year" is
+the only boundary policy the kit owns.
+
+Admitted under the two-consumer rule: **lfp-explorer** is the pilot — it needs
+three disagreeing county sets, one per dataset, which the TopoJSON path cannot
+represent — and **fsa-lfp-eligibility-web** / **fsa-lfp-eligibility** are
+county-choropleth apps that will need the same Census vintages.
+
+### Added
+
+- **`loadCountyIndex(url, { key })`** — fetch + decode a county index sidecar
+  (`sfsa-county-index/1`), promise-cached per URL for the session. The tiled
+  counterpart of `loadCounties()`, taking a URL rather than a vintage because
+  there are far more tilesets than there are FSA vintages.
+- **`_decodeIndex(json, { key, baseUrl })`** — the sidecar decode, underscored
+  and exported for the same reason `_decodeTopology` is. Returns the same shape
+  minus the geometry: `index` and `names` are the same Maps, `fc` and
+  `statesMesh` are `null`, and `tiled: true` is the marker.
+  - `index` holds **records** — `{id, county, state, bbox}` — not Features.
+    A `{type:'Feature', geometry:null}` stand-in would satisfy every truthiness
+    check and make `countyCentroid()` silently return `null`, which is a fly-to
+    landing nowhere.
+  - `bounds` is **read, not recomputed**, which is the opposite of the TopoJSON
+    path's rule and deliberate: on this path it is the fixed definition of the
+    coordinate space, not a measurement of one tileset's geometry.
+  - `tiles.url` is resolved **relative to the sidecar**. The sidecar names its
+    own archive, so a producer can rename or content-hash it and no consumer
+    changes a line. Never compose an archive filename in app code.
+- **`TILE_BASE`, `BOUNDARY_INDEX_URLS`, `registerTileProtocol()`** and the
+  tiled branch of `addCountyLayers` — one vector source with two source-layers,
+  since the counties and the state mesh live in the same tile of the same
+  archive.
+- **`handle.featureRef(id)` / `handle.sourceRef()` / `handle.sourceLayers` /
+  `handle.layers` / `handle.tiled`.** `layers` is the six ids by role, so an app
+  inserting its own layer can anchor to `handle.layers.selectedCasing` instead
+  of indexing `layerIds`.
+- **`countyCentroid()` accepts a sidecar record.** The two paths give the *same
+  number*, and that is why the sidecar publishes a bbox rather than a centroid:
+  this function has always returned the mean of the feature bbox, so a `?lng&lat`
+  deep link minted on one path still lands on the other.
+- **`swapVintage()` refuses to cross transports**, loudly. A layer's source type
+  and its `source-layer` are both fixed when the source is created, so there is
+  nothing to swap — `dispose()` and re-add is the honest cost.
+- **`MAX_BOUNDS_PAD_DEG`** (map.js) — the cage padding, named and exported
+  because **re-caging is the consumer's job and there is no helper for it.** An
+  app whose extent changes after boot has to re-point four things and only three
+  have a method; the fourth is
+  `map.setMaxBounds(padBounds(next, MAX_BOUNDS_PAD_DEG))`. Forgetting it is
+  invisible while every extent is the same shape, and stops being invisible the
+  moment a composite arrives in a different coordinate space. The demo was
+  missing exactly this call.
+- **`captureCompositeMap({ idleTimeoutMs })`, and `timedOut` on its result.**
+  The 20 s default was set for a GeoJSON composite that settles in under a
+  second; a tiled one is waiting on network range requests. A timeout is not an
+  error but a possibly-incomplete picture, so it is reported rather than thrown
+  — **check it**, or you cannot tell a good export from a bad one.
+- `vendor/pmtiles-4.5.0/` — the pmtiles IIFE browser global, one more classic
+  script, only for apps on the tiled path.
+- **`tools/check-tiled.mjs`** (49 assertions) and a fourth check in
+  `tools/check-frozen.mjs` (vendor trees must contain nothing the manifest does
+  not name — check 2 was table-driven and never walked them).
+- A **Geometry** control in `demo/`, plus `?geometry=pmtiles`.
+
+### `['get', 'id']` is now the only thing that *can* work
+
+v0.2.1 was a precondition for this release, not just a fix. These MVTs carry
+**no feature id at all** — tippecanoe wrote the 5-character FSA code as a string
+*property* and nothing else — and MapLibre evaluates a layer filter in the
+worker against the **raw** vector-tile feature, before `promoteId` is applied.
+So `['id']` in a filter reads `undefined` and matches *nothing*: not "matches
+the wrong number", as on the GeoJSON path, but nothing at all. Both selection
+layers already compare the property, so the ring works on the tiled path from
+the first frame.
+
+### MapLibre does not throw when `sourceLayer` is missing
+
+This is why `handle.featureRef()` is a helper and a gate rather than a comment.
+All three call sites in MapLibre 5.18 read
+
+```js
+: this.fire(new t.k(new Error("The sourceLayer parameter must be provided for vector source types.")));
+```
+
+and then the statement ends. `Evented.fire` finishes with
+`else t instanceof gt && console.error(t.error)` — so an app with **no** `error`
+listener gets a console line and a no-op, an app **with** one gets silence, and
+`getFeatureState()` answers `undefined` either way. The observable failure is a
+completely grey choropleth with no exception anywhere to catch: the same shape as
+the v0.2.1 ring bug. Every feature-state call in `county.js` now goes through
+`featureRef()`, and `check-tiled.mjs` asserts the silent failure as a negative
+control so it cannot be deleted as ceremony.
+
+**Consumers should route their own feature-state calls through it too** — most
+of all verification harnesses, which are the likeliest place for this to hide,
+because "every county is `undefined`" reads as "nothing painted yet".
+
+### Unchanged, and worth stating
+
+`applyThemePaints()` needed no change at all: every call is layer-addressed, and
+paint properties know nothing about `source-layer`. `BOUNDARY_URLS`,
+`loadCounties()`, `_decodeTopology()`, `vintageForYear()`, `searchItems()` and
+`initCountyTooltip()` are untouched. The last eight assertions of
+`check-tiled.mjs` are the no-regression half: on the TopoJSON path, two geojson
+sources rather than one, not one layer carrying a `source-layer` key,
+`featureRef()` without a `sourceLayer` member, `setData` twice and never
+`setUrl`.
+
+### Fixed (docs)
+
+- **HOUSE-STYLE §7 said `setData` wipes feature-state. It does not** — and the
+  paragraph's own conclusion ("the last hovered county keeps its halo forever")
+  only follows if state *survives*. `GeoJSONSource.setData` forwards data to the
+  worker and never touches the feature-state store, which lives on the tile
+  manager. `county.js` had it right; the guidance was self-contradictory.
+- HOUSE-STYLE §7's layer order omitted the hover outline and collapsed the
+  two-layer selection into one.
+- AGENTS.md §7 said "no tile provider"; there is now one, and the reason the
+  rule exists is unchanged — it is this project's own origin, public and
+  CORS-`*`, and nothing authenticates to it.
+- README's CSP paragraph claimed `'self'` plus one origin is the entire policy
+  for every consumer. True on the TopoJSON path, and one origin short on the
+  tiled one.
+
 ## [0.2.1] — 2026-08-21
 
 One fix: the county selection ring, which has never drawn. No API, selector, or

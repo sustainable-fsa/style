@@ -7,14 +7,14 @@
 
      Two kinds of URL live below, and the difference is deliberate:
 
-       https://sustainable-fsa.com/style/v0.2.1/…   ← kit code, VERSION-PINNED
+       https://sustainable-fsa.com/style/v0.3.0/…   ← kit code, VERSION-PINNED
        https://sustainable-fsa.com/style/vendor/…   ← vendored third-party
                                                        libraries, pinned by the
                                                        directory name instead
                                                        (maplibre-gl-5.18.0)
 
      Pin the kit version. Tracking a moving path means a theme change lands in
-     your app unannounced; bump v0.2.1 → v0.3.0 when you have looked at it.
+     your app unannounced; bump v0.3.0 → v0.4.0 when you have looked at it.
 
      Everything is served from the same origin as the apps, so subresource
      integrity is optional here — the pinned path is what protects you. Do not
@@ -43,6 +43,19 @@
      up from blob URLs. connect-src and img-src must also list whatever tile,
      glyph, sprite, and data origins your map actually fetches — add them, do
      not relax the directive to '*'.
+
+     THE TILED COUNTY PATH NEEDS ONE MORE ORIGIN, and only one. county.js can
+     draw its counties from PMTiles archives (county.js § Vector tiles) served
+     from a CDN that does range requests, which GitHub Pages does not. An app on
+     that path adds
+
+       connect-src 'self' https://sustainable-fsa.com https://data.sustainable-fsa.com;
+
+     and nothing else. In particular DO NOT widen worker-src: MapLibre 5 runs a
+     registered protocol handler on the MAIN thread — the worker finds no
+     `pmtiles` handler in its own registry and forwards the request back — so
+     the range fetches are governed by connect-src. worker-src stays `blob:`.
+     An app on the TopoJSON path needs no CSP change at all.
 
      If a vendor library trips style-src by writing a style ATTRIBUTE, add
      style-src-attr 'unsafe-inline' rather than putting 'unsafe-inline' on
@@ -101,20 +114,25 @@
      src is relative to that stylesheet, so this preload must point at the same
      versioned path the stylesheet is loaded from. -->
 <link rel="preload" as="font" type="font/woff2" crossorigin
-      href="https://sustainable-fsa.com/style/v0.2.1/theme/fonts/roboto-v51-latin-wght.woff2">
+      href="https://sustainable-fsa.com/style/v0.3.0/theme/fonts/roboto-v51-latin-wght.woff2">
 
 <!-- MapLibre GL 5.18.0 — map apps only. Vendored; the version is in the path. -->
 <link rel="stylesheet" href="https://sustainable-fsa.com/style/vendor/maplibre-gl-5.18.0/maplibre-gl.css">
 
 <!-- Sustainable FSA house style. Loads AFTER the vendor sheet so §4's control
      polish wins without needing !important on every declaration. -->
-<link rel="stylesheet" href="https://sustainable-fsa.com/style/v0.2.1/theme/sfsa-theme.css">
+<link rel="stylesheet" href="https://sustainable-fsa.com/style/v0.3.0/theme/sfsa-theme.css">
 
 <!-- ==========================================================================
      Script tags — place near the END of <body>, in this order:
 
 <script src="https://sustainable-fsa.com/style/vendor/maplibre-gl-5.18.0/maplibre-gl.js"></script>
 <script src="https://sustainable-fsa.com/style/vendor/topojson-client-3.1.0/topojson-client.min.js"></script>
+<!-- Only for the TILED county path (county.js § Vector tiles). An app that
+     loads its geometry from the TopoJSON boundary archives does not need this
+     and should not ship it; an app on the tiled path does not need
+     topojson-client above. Both are listed because most pages want one. -->
+<script src="https://sustainable-fsa.com/style/vendor/pmtiles-4.5.0/pmtiles.js"></script>
 <script type="module" src="app.js"></script>
 
      The two vendor files are CLASSIC scripts: they define the globals

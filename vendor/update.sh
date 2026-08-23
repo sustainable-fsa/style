@@ -14,7 +14,8 @@
 #
 # Two destinations, because they play different roles in a kit release:
 #
-#   vendor/       Heavy UMD browser globals (maplibre-gl, topojson-client).
+#   vendor/       Heavy UMD browser globals (maplibre-gl, topojson-client,
+#                 pmtiles).
 #                 These live OUTSIDE the versioned vX.Y.Z/ release snapshots
 #                 and are referenced by library version, so a single copy is
 #                 shared by every release and every consuming app.
@@ -37,6 +38,7 @@ set -eu
 # ---------------------------------------------------------------------------
 MAPLIBRE_VERSION="5.18.0"
 TOPOJSON_CLIENT_VERSION="3.1.0"
+PMTILES_VERSION="4.5.0"
 MARKED_VERSION="18.0.10"
 
 # The Roboto variable font is NOT fetched by this script; see the note printed
@@ -94,6 +96,25 @@ install_file() {
 $dest_dir/$dest_name"
 }
 
+# install_url <url> <dest-dir> <dest-name>
+# Copies one file fetched straight from a URL rather than from the npm tarball.
+# Needed for exactly one thing: a library whose published tarball omits its
+# LICENSE. Vendoring the code without the licence text is not an option, so the
+# text comes from the project's own repository and the manifest row in
+# vendor/VENDORED.md records that different provenance explicitly.
+install_url() {
+    url="$1"
+    dest_dir="$2"
+    dest_name="$3"
+
+    echo "==> Downloading $url"
+    mkdir -p "$dest_dir"
+    curl -fL "$url" -o "$dest_dir/$dest_name"
+    echo "    wrote $dest_dir/$dest_name"
+    WRITTEN="$WRITTEN
+$dest_dir/$dest_name"
+}
+
 # ---------------------------------------------------------------------------
 # maplibre-gl — the map engine (BSD-3-Clause). UMD global, vendor/.
 # ---------------------------------------------------------------------------
@@ -113,6 +134,31 @@ fetch_tarball "topojson-client" "$TOPOJSON_CLIENT_VERSION"
 TOPOJSON_SRC="$TMP_DIR/topojson-client-$TOPOJSON_CLIENT_VERSION/package"
 install_file "$TOPOJSON_SRC/dist/topojson-client.min.js" "$TOPOJSON_DIR"
 install_file "$TOPOJSON_SRC/LICENSE" "$TOPOJSON_DIR" "LICENSE"
+
+# ---------------------------------------------------------------------------
+# pmtiles — reads a PMTiles archive over HTTP range requests and registers a
+# `pmtiles://` protocol with MapLibre (BSD-3-Clause). UMD global, vendor/.
+#
+# `dist/pmtiles.js` is the IIFE browser build: it assigns a single `pmtiles`
+# global (Protocol, PMTiles, FetchSource, SharedPromiseCache, …) and has its
+# one dependency, fflate, inlined — the same shape as the two globals above,
+# and the reason this can be a classic <script> in a kit with no build step.
+#
+# The tarball carries NO LICENSE file, unlike maplibre-gl and topojson-client,
+# so the licence text is fetched from the project repository instead — and from
+# a PINNED COMMIT, not `main`. The repository publishes no tag for the JS
+# package (it tags the Rust and Go implementations), and a moving ref is the one
+# thing this vendoring model exists to rule out: re-running this script in a
+# year could write different bytes and turn check-frozen red for a reason nobody
+# can reconstruct. The text is the BSD-3 that package.json declares.
+# ---------------------------------------------------------------------------
+PMTILES_DIR="$VENDOR_DIR/pmtiles-$PMTILES_VERSION"
+PMTILES_LICENSE_COMMIT="182d5b3cfdc2f5a6adbc54630c612da2f6086bdd"
+fetch_tarball "pmtiles" "$PMTILES_VERSION"
+PMTILES_SRC="$TMP_DIR/pmtiles-$PMTILES_VERSION/package"
+install_file "$PMTILES_SRC/dist/pmtiles.js" "$PMTILES_DIR"
+install_url "https://raw.githubusercontent.com/protomaps/PMTiles/$PMTILES_LICENSE_COMMIT/LICENSE" \
+    "$PMTILES_DIR" "LICENSE"
 
 # ---------------------------------------------------------------------------
 # marked — renders Markdown help/about copy (MIT). ES module, vendor-esm/,

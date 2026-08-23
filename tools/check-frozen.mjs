@@ -134,6 +134,8 @@ if (!existsSync(vendoredPath)) {
   const lines = md.split('\n');
   let cols = null;
   let rows = 0;
+  // Repo-relative paths the manifest names, for check 4 below.
+  var listedVendorFiles = new Set();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -163,6 +165,7 @@ if (!existsSync(vendoredPath)) {
       errors.push(`vendor/VENDORED.md: ${rawPath} is listed but MISSING from disk`);
       continue;
     }
+    listedVendorFiles.add(rawPath.replace(/\\/g, '/'));
     const got = sha256(file);
     verified++;
     rows++;
@@ -174,7 +177,36 @@ if (!existsSync(vendoredPath)) {
   if (!rows) errors.push('vendor/VENDORED.md: no File/sha256 rows found — has the table shape changed?');
 }
 
-/* ── 3. snippets/head.html kit URLs ──────────────────────────────────────── */
+/* ── 3. vendor tree completeness ─────────────────────────────────────────────
+   Check 2 proves every file the manifest NAMES is unchanged. It says nothing
+   about a file the manifest does NOT name, because it is table-driven and never
+   walks the trees — so a stray sourcemap, a hand-edited extra, or a half-
+   finished upgrade in a vendor directory is invisible to it. Vendored trees are
+   served verbatim to every consuming page, so "what is on disk" and "what is
+   accounted for" have to be the same set in both directions.
+
+   The trees' own bookkeeping is exempt by name; .DS_Store is already dropped by
+   walk() via IGNORED_FILES. */
+
+const VENDOR_BOOKKEEPING = new Set(['vendor/VENDORED.md', 'vendor/update.sh']);
+
+if (typeof listedVendorFiles !== 'undefined') {
+  for (const tree of ['vendor', 'vendor-esm']) {
+    const dir = join(root, tree);
+    if (!existsSync(dir)) continue;
+    for (const abs of walk(dir)) {
+      const rel = relative(root, abs).split(sep).join('/');
+      if (VENDOR_BOOKKEEPING.has(rel)) continue;
+      if (listedVendorFiles.has(rel)) continue;
+      errors.push(`${rel} is present in a vendored tree but NO vendor/VENDORED.md row `
+        + 'names it. Every byte served from vendor/ is a published dependency: add a '
+        + 'manifest row with its provenance, licence and sha256, or delete the file.');
+    }
+    verified++;
+  }
+}
+
+/* ── 4. snippets/head.html kit URLs ──────────────────────────────────────── */
 
 const KIT_PREFIX = 'https://sustainable-fsa.com/style/';
 const headPath = join(root, 'snippets/head.html');

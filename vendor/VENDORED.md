@@ -34,7 +34,7 @@ The two trees differ in how they relate to a versioned kit release:
 
 | Tree | Role | Inside a `vX.Y.Z/` snapshot? |
 | --- | --- | --- |
-| `vendor/` | Heavy UMD browser globals (maplibre-gl, topojson-client). Referenced by **library version**, so one copy is shared by every kit release and every consuming app — a release bump never re-copies a megabyte of JavaScript. | **No** — lives outside version snapshots |
+| `vendor/` | Heavy UMD browser globals (maplibre-gl, topojson-client, pmtiles). Referenced by **library version**, so one copy is shared by every kit release and every consuming app — a release bump never re-copies a megabyte of JavaScript. | **No** — lives outside version snapshots |
 | `vendor-esm/` | Small ES modules (marked) imported by kit modules. | **Yes** — byte-copied into each release |
 | `theme/fonts/` | The Roboto variable font, referenced by a same-directory relative `url()` from `theme/sfsa-theme.css`. | **Yes** — byte-copied into each release |
 
@@ -54,6 +54,30 @@ path.
 | maplibre-gl | 5.18.0 | same tarball (`LICENSE.txt`) | `vendor/maplibre-gl-5.18.0/LICENSE` | `ee5fc05a0677eaf69601d2c7db0d9ecd6cc27c3abc1d0733bc9ed34707cf8ef2` | BSD-3-Clause |
 | topojson-client | 3.1.0 | `https://registry.npmjs.org/topojson-client/-/topojson-client-3.1.0.tgz` (`dist/topojson-client.min.js`) | `vendor/topojson-client-3.1.0/topojson-client.min.js` | `25cd02ae486cc5063e0215a4e4cfb15de83700c87ac48bac4d57dc6aaf3ebb89` | ISC |
 | topojson-client | 3.1.0 | same tarball (`LICENSE`) | `vendor/topojson-client-3.1.0/LICENSE` | `4c4d15b635e04e691825a76db7d33f7f2033b55669a7430011694f31e6c65999` | ISC |
+| pmtiles | 4.5.0 | `https://registry.npmjs.org/pmtiles/-/pmtiles-4.5.0.tgz` (`dist/pmtiles.js`) | `vendor/pmtiles-4.5.0/pmtiles.js` | `caf981bc46f6327ee7e65d5dc964d89d38a69f60edca2bd4c5c890c21b554c6c` | BSD-3-Clause |
+| pmtiles | 4.5.0 | **not in the tarball** — `https://raw.githubusercontent.com/protomaps/PMTiles/182d5b3cfdc2f5a6adbc54630c612da2f6086bdd/LICENSE` | `vendor/pmtiles-4.5.0/LICENSE` | `0371c38f338835f7fc13ed71176f3d92144e22c8b736a31cced57adbbeb647b3` | BSD-3-Clause |
+
+**Why `pmtiles`' licence row points at a repository and not the tarball.** The
+published npm tarball for `pmtiles` 4.5.0 contains no `LICENSE` file — only
+`dist/`, `src/`, `package.json` and `README.md`. `package.json` declares
+`BSD-3-Clause`, and the text is fetched from the project's own repository by
+`install_url()` in [`update.sh`](update.sh). There is no git tag for the JS
+package (the repository is a monorepo and tags the Rust/Go implementations),
+which is why the URL names **a pinned commit** rather than a version — and
+emphatically not `main`, because a moving ref could write different bytes on a
+re-run and turn `check-frozen` red for a reason nobody could reconstruct. If
+that text ever changes upstream the sha256 above catches it; if the commit is
+ever force-removed the fetch fails loudly.
+
+`dist/pmtiles.js` is the IIFE browser build: one `pmtiles` global, `fflate`
+inlined, no module loader. That is what lets it be a classic `<script>` in a
+kit with no build step, exactly like the two globals above.
+
+Its last line is a `//# sourceMappingURL=pmtiles.js.map` pointing at a file that
+is **deliberately not vendored**, so devtools will 404 for it.
+`vendor/maplibre-gl-5.18.0/maplibre-gl.js` ends the same way for the same
+reason: the maps are large, nobody steps through a vendored library here, and an
+unmanifested file in a vendor tree is worse than a 404 in a devtools panel.
 
 ### `vendor-esm/` — ES modules (inside release snapshots)
 
