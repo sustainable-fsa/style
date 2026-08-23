@@ -10,6 +10,107 @@ Releases are immutable directories: `vX.Y.Z/` is a byte-copy snapshot with a
 `MANIFEST.sha256`, re-verified by CI on every run. A bad release gets a new
 patch version, never an edit.
 
+## [0.4.0] — 2026-08-23
+
+**Changing county authority no longer shows the reader a hole.** One change, on
+the tiled path, and it is the one an app cannot make for itself: `swapVintage()`
+is double-buffered and `await`-able, and `warmGeometry()` lets an app load the
+next archive before it is asked for. MINOR rather than PATCH because the tiled
+path's layer id STRINGS moved and the swap's return type changed; the TopoJSON
+path is byte-for-byte what it was.
+
+### Fixed
+
+- **A change of authority used to be three wrong maps in half a second.**
+  Measured in lfp-explorer, switching a drought map from the 2025 Census
+  counties to the FSA LFP determination boundaries — local server, warm CDN,
+  per-frame sampling of what the fill layer was actually rendering:
+
+  | | what the reader saw |
+  |---|---|
+  | t+359 ms | **grey** — `removeFeatureState()` had run and the repaint had not; ~100 ms |
+  | t+460 ms | **the new dataset's numbers on the old authority's polygons**; ~100 ms |
+  | t+563 ms | **blank** — `clearTiles()`, nothing drawn at all; ~400 ms |
+  | t+963 ms | the new archive |
+
+  All three came from one source trying to be two things. The middle one is the
+  serious one, and it is the one no consumer could see coming: **`setUrl()` does
+  not clear tiles when it is called, it clears them when the new TileJSON
+  resolves.** An app that awaited the swap before painting — lfp-explorer did,
+  deliberately, with a comment saying why — still painted one dataset's numbers
+  onto another authority's boundaries for as long as the pmtiles header and
+  directory reads took. That is the misregistration this fleet treats as a wrong
+  map (HOUSE-STYLE §7), arriving through the one call that was supposed to
+  prevent it.
+
+  Now: the incoming archive gets its own source and its own six layers at zero
+  opacity, is given the colours and the selection while nobody can see it, and
+  is flipped to only once it is really drawable. The outgoing stack keeps
+  drawing the last true picture until that instant. `tools/check-tiled.mjs`
+  asserts it by reading PIXELS — Connecticut is eight traditional counties on
+  dd22 and nine planning regions on census 2022, so colouring one blue and the
+  other green makes every frame of a swap classifiable: **every sampled frame is
+  one authority or the other, never grey and never background.**
+
+- **The feature-state wipe and the repaint are one task on both paths.** The
+  wipe is still necessary — state is keyed by id and survives `setData()` and
+  `setUrl()`, so a stale id would keep the old authority's colour — but
+  `swapVintage(counties, { colors })` now applies the new colours in the same
+  task, so no frame of `--no-data` grey can escape between them.
+
+### Added
+
+- **`handle.warmGeometry(counties)`** — load an archive drawable without showing
+  it, so a later swap to it is a paint property and nothing else. The signal is
+  intent: `pointerenter` or `focus` on the control that would cause the swap is
+  about the half-second an archive needs. Best-effort by contract; a warm-up
+  that fails costs a slower swap and nothing else.
+- **`addCountyLayers({ buffers, swapTimeoutMs })`**, `GEOMETRY_BUFFERS` (2) and
+  `SWAP_TIMEOUT_MS` (8000). `buffers` is how many archives may be resident,
+  counting the one on screen: the second is what makes going BACK instant, and
+  it is a knob because it is not free — a retired stack is transparent rather
+  than hidden, so it goes on requesting tiles for the current view (~200 KB per
+  camera settle on this family). `buffers: 1` gives that up and keeps the
+  blank-free swap. The cap is a ceiling at every instant, including while a swap
+  or a warm-up is in flight: an arriving archive is trimmed into the cap as soon
+  as it is built, because a resident stack is one asking for tiles.
+- **`handle.geometry()`** — `{front, resident, cap, pending}`, for a harness or a
+  debug readout.
+
+### Changed
+
+- **`swapVintage()` returns a Promise** of
+  `{flipped, key, timedOut, reused, superseded}`. `timedOut` means it flipped on
+  the ceiling rather than on evidence, the same shape and the same obligation as
+  `captureCompositeMap()`'s. `superseded` means a later swap won the race — the
+  reader's last request is always the one that lands, including when that
+  request is "back to where I was", which cancels the swap in flight.
+- **Tiled layer ids carry a stack slot suffix**: `sfsa-county-fill#0`,
+  `sfsa-county-line#0`, … and `#1` for the next archive. **Read
+  `handle.layers`** — which is what it has been for since v0.3.0 — and read it
+  at the moment of use.
+
+  The alternative was canonical ids for the front stack and suffixes for the
+  buffer, and it was rejected on purpose: a retired stack is transparent, not
+  hidden, so it still answers `queryRenderedFeatures`, and a consumer holding
+  the literal `'sfsa-county-fill'` would have read the right geometry after an
+  even number of swaps and a plausible-looking wrong one after an odd number.
+  This kit has shipped that failure shape twice (the missing `sourceLayer` in
+  0.3.0, the `['id']` filter in 0.2.1). With every id suffixed a stale literal
+  names no layer at all, which is loud.
+
+  **The geojson path keeps the canonical six, unsuffixed.** It has no buffering
+  to need slots — `setData()` swaps geometry in place without a blank — and
+  there is no reason to break a consumer that has been drawing TopoJSON since
+  0.1.0. `tools/check-tiled.mjs` asserts that half too.
+- **`initCountyTooltip` re-asks which layer to query on every move** instead of
+  capturing one at init, for the same reason.
+- **A disposed handle throws when asked about geometry** (`handle.layers`,
+  `.counties`, `.sourceId`, `featureRef()`) rather than answering with the stack
+  it used to have — every one of those answers becomes an id handed to MapLibre,
+  where a stale one is a silent no-op. `setHover(null)` / `setSelected(null)`
+  stay safe after dispose, so a tooltip torn down after its handle cannot throw.
+
 ## [0.3.1] — 2026-08-23
 
 One fix, on the tiled county path: **an aborted tile request is silent again.**

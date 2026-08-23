@@ -534,6 +534,16 @@ path, authority.
   the selection sits above the state mesh so a selected county on a state line
   still reads as selected. (`addCountyLayers` builds exactly this, in this
   order, on both geometry paths — `handle.layerIds` is the list.)
+- **Changing geometry must never show a hole.** A county map that goes grey,
+  then blank, then right is three wrong maps in half a second, and the middle
+  frame is worse than either: on the tiled path, re-pointing one vector source
+  paints the arriving dataset's numbers onto the outgoing authority's polygons
+  for as long as its TileJSON takes to resolve. So a change of authority is
+  **double-buffered** — the incoming archive gets its own layers, is coloured
+  while it is still invisible, and is flipped to only when it is really
+  drawable. `handle.swapVintage()` is that, it is `await`-able, and the ids it
+  answers with move: read `handle.layers`, never a literal (`county.js`
+  § Layers).
 - **Paints cannot read CSS custom properties.** MapLibre style values are
   resolved by the GL renderer, not the CSS engine, so `var(--accent)` in a paint
   is simply invalid. Resolve tokens with

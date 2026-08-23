@@ -231,6 +231,27 @@ Each of these costs an afternoon the first time.
   `source-layer` are fixed when the source is created, so there is nothing to
   swap. `handle.dispose()` and `addCountyLayers()` again — and dispose the
   tooltip too, since it closes over the old handle.
+- **`await swapVintage()`, and hand it the colours** (v0.4.0). On the tiled path
+  it now builds the arriving archive's own layers, paints them out of sight and
+  flips when they are drawable, so the promise resolving is the only thing that
+  says the new authority is on screen. Passing `{ colors }` is what fuses the
+  feature-state wipe to the repaint; without them the map shows a frame of every
+  county grey. Check `timedOut` on the result the way you check
+  `captureCompositeMap()`'s.
+- **Never hold a tiled layer id across a swap** (v0.4.0). The tiled path keeps
+  more than one archive resident, so its layer ids carry a slot suffix
+  (`sfsa-county-fill#0`) and `handle.layers` moves when the front does. A
+  retired stack is transparent rather than hidden — that is what keeps it warm
+  for the trip back — so it still answers `queryRenderedFeatures`: pass
+  `{ layers: [handle.layers.fill] }`, read at the moment of use, or you will be
+  querying geometry the reader stopped looking at. The **geojson path keeps the
+  canonical six ids**, unsuffixed; nothing there changed.
+- **Warm the next archive on intent** (v0.4.0). `handle.warmGeometry(counties)`
+  loads one without showing it. Wire it to `pointerenter` / `focus` on the
+  control that would cause the swap — that half-second is about what an archive
+  needs — and swallow its failures: a warm-up that did not happen costs a slower
+  swap and nothing else. Resident archives are capped by
+  `addCountyLayers({ buffers })`, default two.
 - **Check `timedOut` on `captureCompositeMap()`.** A poster whose map never went
   idle is exported as drawn, and on the tiled path "idle" is waiting on network
   range requests. It is reported rather than thrown because only you know

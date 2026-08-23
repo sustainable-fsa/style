@@ -66,6 +66,12 @@ generalized out of it.
   verification found.
 - Its `qa-report.txt` names the county-years with no reported period — the app
   must distinguish those from counties with no polygon (HOUSE-STYLE §5.2, §7).
+- **The proving consumer for the tiled path and for v0.4.0's buffered swap.** It
+  draws four data families on three county authorities and twenty-one tilesets,
+  so it changes authority on a dataset toggle, a view switch AND a year step —
+  which is what made the old `setUrl()` swap's grey/wrong/blank sequence
+  unmissable, and what the double buffer and `warmGeometry()` were measured
+  against.
 
 ### fsa-lfp-eligibility-web — next, and it starts with a bug fix
 

@@ -53,6 +53,10 @@ const ROOT = resolve(process.argv[2] || join(HERE, '..'));
 const TILES = 'https://data.sustainable-fsa.com/data-tiles/tiles/';
 const A = { key: 'fsa-counties-dd22', url: TILES + 'fsa-counties-dd22-index.json', n: 3106 };
 const B = { key: 'census-counties-2022', url: TILES + 'census-counties-2022-index.json', n: 3222 };
+/* A THIRD, for the eviction case alone: warming an archive while the resident
+   cap is already full has to retire something COLDER than the warm-up itself,
+   and two tilesets cannot tell that apart from doing nothing. */
+const C = { key: 'fsa-counties-dd17', url: TILES + 'fsa-counties-dd17-index.json', n: 3104 };
 
 /* Autauga County, Alabama. Chosen because its id has a LEADING ZERO — the
    whole v0.2.1 bug class — and because it exists in every authority in the
@@ -196,10 +200,19 @@ const laid = await page.evaluate(async ({ county }) => {
   handle.recolor(new Map([[county, 'rgb(1, 2, 3)']]));
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
+  const transitions = handle.layerIds.map((id) => {
+    const L = map.getStyle().layers.find((l) => l.id === id);
+    const prop = L.type === 'fill' ? 'fill-opacity-transition' : 'line-opacity-transition';
+    return L.paint[prop] || null;
+  });
+
   return {
     sourceType: src.type,
     sourceUrl: src.url,
     promoteId: src.promoteId,
+    sourceId: handle.sourceId,
+    geometry: handle.geometry(),
+    transitions,
     minzoom: live.minzoom, maxzoom: live.maxzoom,
     hasTileBounds: !!live.tileBounds,
     vectorLayerIds: live.vectorLayerIds,
@@ -233,30 +246,41 @@ check('promoteId is the OBJECT form, naming the counties source-layer',
   JSON.stringify(laid.promoteId));
 check('one source, not two: the state mesh is a source-layer of the same archive',
   laid.stateSourceCollapsed === true && laid.secondSource === 1, `sources=${laid.secondSource}`);
-check('all six layer ids are present and unchanged from the geojson path',
+check('all six layer roles are present, and on this path every id carries the '
+  + 'stack SLOT SUFFIX — the canonical six belong to the geojson path alone',
   Object.keys(laid.specs).length === 6
-  && Object.keys(laid.specs).every((k) => k.startsWith('sfsa-')), JSON.stringify(Object.keys(laid.specs)));
+  && Object.keys(laid.specs).every((k) => k.startsWith('sfsa-') && k.endsWith('#0')),
+  JSON.stringify(Object.keys(laid.specs)));
 check('every county layer carries source-layer "counties"',
-  ['sfsa-county-fill', 'sfsa-county-line', 'sfsa-county-hover',
-    'sfsa-county-selected-casing', 'sfsa-county-selected']
+  [laid.layers.fill, laid.layers.line, laid.layers.hover,
+    laid.layers.selectedCasing, laid.layers.selected]
     .every((id) => laid.specs[id].sourceLayer === 'counties'),
   JSON.stringify(Object.fromEntries(Object.entries(laid.specs).map(([k, v]) => [k, v.sourceLayer]))));
 check('the state line layer carries source-layer "states"',
-  laid.specs['sfsa-state-line'].sourceLayer === 'states');
+  laid.specs[laid.layers.stateLine].sourceLayer === 'states');
 check('both selection filters compare [get, id] — the PROPERTY, never [id]',
-  ['sfsa-county-selected-casing', 'sfsa-county-selected'].every((id) => {
+  [laid.layers.selectedCasing, laid.layers.selected].every((id) => {
     const f = laid.specs[id].filter;
     return Array.isArray(f) && f[0] === '==' && Array.isArray(f[1]) && f[1][0] === 'get' && f[1][1] === 'id';
-  }), JSON.stringify(laid.specs['sfsa-county-selected'].filter));
+  }), JSON.stringify(laid.specs[laid.layers.selected].filter));
+check('EVERY opacity property declares a ZERO-duration transition — the spec '
+  + 'default of 300ms would cross-fade the flip, showing two archives at once',
+  laid.transitions.length === 6
+  && laid.transitions.every((t) => t && t.duration === 0),
+  JSON.stringify(laid.transitions));
 check('handle.featureRef() carries source, sourceLayer and a STRING id',
-  laid.featureRef.source === 'sfsa-counties' && laid.featureRef.sourceLayer === 'counties'
+  laid.featureRef.source === laid.sourceId && laid.featureRef.sourceLayer === 'counties'
   && laid.featureRef.id === COUNTY, JSON.stringify(laid.featureRef));
 check('handle.sourceRef() carries the sourceLayer a wipe needs',
-  laid.sourceRef.source === 'sfsa-counties' && laid.sourceRef.sourceLayer === 'counties',
+  laid.sourceRef.source === laid.sourceId && laid.sourceRef.sourceLayer === 'counties',
   JSON.stringify(laid.sourceRef));
 check('handle.tiled, .sourceLayers and .layers are exposed',
   laid.tiled === true && laid.sourceLayers.counties === 'counties'
-  && laid.sourceLayers.states === 'states' && laid.layers.fill === 'sfsa-county-fill');
+  && laid.sourceLayers.states === 'states' && laid.layers.fill === 'sfsa-county-fill#0');
+check('handle.geometry() reports the archive on screen, what is resident, and the cap',
+  laid.geometry.front === TILES + A.key + '.pmtiles'
+  && laid.geometry.resident.length === 1 && laid.geometry.cap === 2
+  && laid.geometry.pending === null, JSON.stringify(laid.geometry));
 check('THE PAINT LANDED: recolor() put the colour in feature state on a vector source',
   laid.state && laid.state.color === 'rgb(1, 2, 3)', JSON.stringify(laid.state));
 
@@ -267,21 +291,22 @@ const rendered = await page.evaluate(async ({ county }) => {
   map.jumpTo({ center: [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2], zoom: 9 });
   await new Promise((r) => map.once('idle', r));
 
-  const fills = map.queryRenderedFeatures({ layers: ['sfsa-county-fill'] });
+  const L = handle.layers;
+  const fills = map.queryRenderedFeatures({ layers: [L.fill] });
   const mine = fills.filter((f) => f.properties.id === county);
   handle.setSelected(county);
   await new Promise((r) => map.once('idle', r));
   const q = (layer) => map.queryRenderedFeatures({ layers: [layer] }).length;
-  const lit = { ring: q('sfsa-county-selected'), casing: q('sfsa-county-selected-casing') };
+  const lit = { ring: q(L.selected), casing: q(L.selectedCasing) };
   handle.setSelected(null);
   await new Promise((r) => map.once('idle', r));
-  const cleared = { ring: q('sfsa-county-selected'), casing: q('sfsa-county-selected-casing') };
+  const cleared = { ring: q(L.selected), casing: q(L.selectedCasing) };
   return {
     fillCount: fills.length,
     mineCount: mine.length,
     idType: mine.length ? typeof mine[0].id : 'none',
     idValue: mine.length ? mine[0].id : null,
-    stateCount: q('sfsa-state-line'),
+    stateCount: q(L.stateLine),
     lit, cleared,
   };
 }, { county: COUNTY });
@@ -298,36 +323,79 @@ check('THE RING DRAWS for a leading-zero id (the v0.2.1 bug, on the new path)',
 check('the ring clears when the selection is dropped',
   rendered.cleared.ring === 0 && rendered.cleared.casing === 0, JSON.stringify(rendered.cleared));
 
-/* ── 4. Swapping authority in place ──────────────────────────────────────── */
+/* ── 4. Swapping authority: the buffered flip ─────────────────────────────────
+   Before v0.4.0 this was `setUrl()` on one source, and every assertion below
+   the fold passed while the reader watched the map go grey, then wrong, then
+   blank (county.js § Layers has the measured timeline). So the assertions here
+   are about the MECHANISM — a second stack, and the outgoing one still drawing
+   until the incoming is really drawable — and § 4b is about what a reader would
+   have seen. */
 const swapped = await page.evaluate(async ({ b, county }) => {
   const map = window.map, handle = window.handle;
   const next = await window.kit.loadCountyIndex(b.url, { key: b.key });
+  const outgoing = { sourceId: handle.sourceId, layers: handle.layers };
+
+  // Did anything re-point the OUTGOING source? That is the pre-v0.4.0 swap, and
+  // it is the one call that cannot be made without a blank.
+  const setUrlCalls = [];
+  const src = map.getSource(outgoing.sourceId);
+  const origSetUrl = src.setUrl.bind(src);
+  src.setUrl = (...a) => { setUrlCalls.push(a[0]); return origSetUrl(...a); };
+
   handle.setSelected(county);
-  handle.swapVintage(next);
-  handle.recolor(new Map([[county, 'rgb(4, 5, 6)']]));
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const result = await handle.swapVintage(next, {
+    colors: new Map([[county, 'rgb(4, 5, 6)']]),
+  });
   await new Promise((r) => map.once('idle', r));
-  const srcUrl = map.getStyle().sources[handle.sourceId].url;
+
+  // The retired stack: still there, still following the camera, and TRANSPARENT
+  // rather than hidden — which is what keeps it warm. A future tidy-up to
+  // visibility:none would pass every other assertion in this file and make
+  // going back slow again.
+  const retiredSpec = map.getStyle().layers.find((l) => l.id === outgoing.layers.fill);
+  const retired = retiredSpec ? {
+    present: true,
+    opacity: retiredSpec.paint['fill-opacity'],
+    visibility: (retiredSpec.layout || {}).visibility ?? 'visible',
+    sourceAlive: !!map.getSource(outgoing.sourceId),
+  } : { present: false };
 
   let crossPathError = null;
   try {
-    handle.swapVintage({ fc: { type: 'FeatureCollection', features: [] }, index: new Map() });
+    await handle.swapVintage({ fc: { type: 'FeatureCollection', features: [] }, index: new Map() });
   } catch (err) { crossPathError = err.message; }
 
   return {
-    url: srcUrl,
+    result,
+    setUrlCalls,
+    sourceChanged: handle.sourceId !== outgoing.sourceId,
+    layersChanged: handle.layers.fill !== outgoing.layers.fill,
+    frontUrl: map.getStyle().sources[handle.sourceId].url,
+    geometry: handle.geometry(),
     handleN: handle.counties.n,
     indexSize: handle.counties.index.size,
     ct: ['09001', '09110'].map((id) => handle.counties.index.has(id)),
     state: map.getFeatureState(handle.featureRef(county)),
-    rendered: map.queryRenderedFeatures({ layers: ['sfsa-county-fill'] }).length,
+    rendered: map.queryRenderedFeatures({ layers: [handle.layers.fill] }).length,
+    ring: map.queryRenderedFeatures({ layers: [handle.layers.selected] }).length,
+    retired,
     crossPathError,
   };
 }, { b: B, county: COUNTY });
 
-check('swapVintage() re-points the vector source with setUrl()',
-  typeof swapped.url === 'string' && swapped.url === 'pmtiles://' + TILES + B.key + '.pmtiles',
-  JSON.stringify(swapped.url));
+check('swapVintage() resolves with the archive it flipped to, on evidence '
+  + 'rather than on a timer',
+  swapped.result.flipped === true && swapped.result.timedOut === false
+  && swapped.result.superseded === false
+  && swapped.result.key === TILES + B.key + '.pmtiles', JSON.stringify(swapped.result));
+check('IT NEVER RE-POINTS THE OUTGOING SOURCE. setUrl() is the pre-v0.4.0 swap, '
+  + 'and it clears the tiles it was drawing — there is no way to call it and '
+  + 'keep a picture on screen',
+  swapped.setUrlCalls.length === 0, JSON.stringify(swapped.setUrlCalls));
+check('the arriving archive got its OWN source and its own six layers',
+  swapped.sourceChanged === true && swapped.layersChanged === true
+  && swapped.frontUrl === 'pmtiles://' + TILES + B.key + '.pmtiles',
+  JSON.stringify({ url: swapped.frontUrl, layers: swapped.layersChanged }));
 check('the handle now reports the new authority\'s county count',
   swapped.handleN === B.n && swapped.indexSize === B.n,
   `n=${swapped.handleN} index=${swapped.indexSize}, expected ${B.n}`);
@@ -337,9 +405,270 @@ check('the new authority really is a different county set: census 2022 has '
 check('the paint lands again after the swap', swapped.state && swapped.state.color === 'rgb(4, 5, 6)',
   JSON.stringify(swapped.state));
 check('the swapped archive renders', swapped.rendered > 0, `${swapped.rendered} rendered`);
+check('THE RING SURVIVED THE FLIP: the selection was applied to the incoming '
+  + 'stack before it was shown, not after',
+  swapped.ring >= 1, `${swapped.ring} ring features`);
+check('the retired stack stays resident and TRANSPARENT — not hidden, because a '
+  + 'hidden layer\'s source is never updated and would not be warm to come back to',
+  swapped.retired.present === true && swapped.retired.opacity === 0
+  && swapped.retired.visibility === 'visible' && swapped.retired.sourceAlive === true,
+  JSON.stringify(swapped.retired));
+check('two archives resident under the default cap of two, front first',
+  swapped.geometry.resident.length === 2
+  && swapped.geometry.front === TILES + B.key + '.pmtiles'
+  && swapped.geometry.resident[0] === swapped.geometry.front,
+  JSON.stringify(swapped.geometry));
 check('crossing from the tiled path to a TopoJSON result is refused, loudly',
   typeof swapped.crossPathError === 'string' && /cannot cross geometry paths/.test(swapped.crossPathError),
   JSON.stringify(swapped.crossPathError));
+
+/* ── 4a. Going back, warming ahead, and losing a race ─────────────────────── */
+const again = await page.evaluate(async ({ a, b, c, county }) => {
+  const map = window.map, handle = window.handle;
+  const A2 = await window.kit.loadCountyIndex(a.url, { key: a.key });
+  const B2 = await window.kit.loadCountyIndex(b.url, { key: b.key });
+
+  // Back to A. Its stack is still resident, so nothing is fetched or built.
+  const before = handle.geometry();
+  const back = await handle.swapVintage(A2, { colors: new Map([[county, 'rgb(9, 9, 9)']]) });
+  await new Promise((r) => map.once('idle', r));
+
+  // A swap to the archive already on screen is not a no-op — it adopts the
+  // colours — but it must not build anything either.
+  const same = await handle.swapVintage(A2, { colors: new Map([[county, 'rgb(8, 8, 8)']]) });
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const sameColour = map.getFeatureState(handle.featureRef(county));
+
+  // TWO SWAPS AT ONCE, twice over, because the last request wins by two
+  // different routes and both have to hold.
+  //
+  //   (i) …→B while …→A is still warming, with A ALREADY on screen: the second
+  //       call is answered by the "already there" branch, and the FIRST must
+  //       still be cancelled — otherwise it lands later and the reader ends up
+  //       on the archive they changed their mind about.
+  const raceBack = await Promise.all([
+    handle.swapVintage(B2, { colors: new Map([[county, 'rgb(1, 1, 1)']]) }),
+    handle.swapVintage(A2, { colors: new Map([[county, 'rgb(2, 2, 2)']]) }),
+  ]);
+  await new Promise((r) => map.once('idle', r));
+  await new Promise((r) => setTimeout(r, 300));
+  const afterRaceBack = handle.geometry().front;
+
+  //  (ii) two calls for the same NEW archive: the first is superseded, the
+  //       second flips, and only one stack is ever built for it.
+  const raceFwd = await Promise.all([
+    handle.swapVintage(B2, { colors: new Map([[county, 'rgb(1, 1, 1)']]) }),
+    handle.swapVintage(B2, { colors: new Map([[county, 'rgb(2, 2, 2)']]) }),
+  ]);
+  await new Promise((r) => map.once('idle', r));
+  const afterRaceFwd = handle.geometry();
+  // Back to A for the warm-up case below.
+  await handle.swapVintage(A2, { colors: new Map([[county, 'rgb(9, 9, 9)']]) });
+  await new Promise((r) => map.once('idle', r));
+  const race = raceBack;
+  const afterRace = { front: afterRaceBack, key: handle.counties.key };
+
+  // warmGeometry: bring B in without showing it, then flip to it.
+  const warm = await handle.warmGeometry(B2);
+  const residentAfterWarm = handle.geometry();
+  const frontDuringWarm = handle.geometry().front;
+  const flip = await handle.swapVintage(B2, { colors: new Map([[county, 'rgb(3, 3, 3)']]) });
+  await new Promise((r) => map.once('idle', r));
+
+  // THE EVICTION CASE. The front is B and A is the retired buffer, so the cap
+  // of two is full — warming a THIRD archive has to keep the third and retire
+  // A, not fetch the third and immediately throw it away.
+  const beforeEvict = handle.geometry();
+  const C2 = await window.kit.loadCountyIndex(c.url, { key: c.key });
+  // Read the resident set WHILE the warm-up is in flight, not only after it:
+  // an archive that is resident is an archive requesting tiles on every camera
+  // move, so the cap has to hold here too.
+  const warming = handle.warmGeometry(C2);
+  const midFlight = handle.geometry();
+  const warmThird = await warming;
+  const afterEvict = handle.geometry();
+  const thirdSourceAlive = !!map.getSource(
+    // The stack for C, addressed the only way an outsider can: its layers are
+    // in the style and its source id is on the handle only while it is front.
+    (map.getStyle().layers.find((l) => /^sfsa-county-fill#/.test(l.id)
+      && map.getStyle().sources[l.source].url === 'pmtiles://' + c.url
+        .replace('-index.json', '.pmtiles')) || {}).source || '__none__');
+
+  return {
+    beforeEvict, warmThird, afterEvict, thirdSourceAlive, midFlight,
+    before, back, same, sameColour, race, afterRace, warm,
+    raceFwd, afterRaceFwd,
+    residentAfterWarm, frontDuringWarm, flip,
+    cap: handle.geometry().cap,
+  };
+}, { a: A, b: B, c: C, county: COUNTY });
+
+check('going BACK reuses the retired stack rather than fetching it again — the '
+  + 'whole reason a buffer stays resident',
+  again.back.flipped === true && again.back.reused === true
+  && again.back.key === TILES + A.key + '.pmtiles', JSON.stringify(again.back));
+check('a swap to the archive already on screen flips nothing and adopts the colours',
+  again.same.flipped === false && again.same.reused === true
+  && again.sameColour && again.sameColour.color === 'rgb(8, 8, 8)',
+  JSON.stringify({ same: again.same, colour: again.sameColour }));
+check('a swap that changes its mind back CANCELS the one in flight — the loser '
+  + 'reports superseded and never lands, and the map stays where the reader '
+  + 'last asked for',
+  again.race[0].superseded === true && again.race[0].flipped === false
+  && again.race[1].flipped === false && again.race[1].reused === true
+  && again.afterRace.front === TILES + A.key + '.pmtiles',
+  JSON.stringify({ race: again.race, after: again.afterRace }));
+check('and when two overlapping swaps want the SAME new archive, the second one '
+  + 'flips, the first stands down, and only one stack was built for it',
+  again.raceFwd[0].superseded === true && again.raceFwd[1].flipped === true
+  && again.afterRaceFwd.front === TILES + B.key + '.pmtiles'
+  && new Set(again.afterRaceFwd.resident).size === again.afterRaceFwd.resident.length,
+  JSON.stringify({ race: again.raceFwd, after: again.afterRaceFwd }));
+check('warmGeometry() loads an archive drawable WITHOUT showing it',
+  again.warm.drawable === true && again.frontDuringWarm === TILES + A.key + '.pmtiles'
+  && again.residentAfterWarm.resident.includes(TILES + B.key + '.pmtiles'),
+  JSON.stringify({ warm: again.warm, geom: again.residentAfterWarm }));
+check('...and the swap that follows it is a flip onto geometry already in hand',
+  again.flip.flipped === true && again.flip.reused === true
+  && again.flip.timedOut === false, JSON.stringify(again.flip));
+check('the resident set never grows past the cap',
+  again.residentAfterWarm.resident.length <= again.cap,
+  JSON.stringify(again.residentAfterWarm));
+check('WARMING WITH THE CAP FULL retires something colder, never the archive it '
+  + 'just fetched — a warm-up that evicts itself leaves the resident set '
+  + 'unchanged and the next swap as cold as if nothing had been asked for',
+  again.beforeEvict.resident.length === again.cap
+  && again.afterEvict.resident.length === again.cap
+  && again.afterEvict.resident.includes(TILES + C.key + '.pmtiles')
+  && !again.afterEvict.resident.includes(TILES + A.key + '.pmtiles')
+  && again.afterEvict.front === again.beforeEvict.front
+  && again.warmThird.drawable === true && again.thirdSourceAlive === true,
+  JSON.stringify({ before: again.beforeEvict, after: again.afterEvict,
+    warm: again.warmThird, sourceAlive: again.thirdSourceAlive }));
+check('...and the cap holds WHILE the warm-up is in flight, because a resident '
+  + 'archive is one requesting tiles on every camera move',
+  again.midFlight.resident.length <= again.midFlight.cap
+  && again.midFlight.resident.includes(TILES + C.key + '.pmtiles'),
+  JSON.stringify(again.midFlight));
+
+/* ── 4b. WHAT A READER WOULD HAVE SEEN ───────────────────────────────────────
+   The assertion this release exists for, and it reads PIXELS, because every
+   cheaper proxy passed while the bug was shipping.
+
+   The trick is Connecticut. On dd22 the state is its eight traditional
+   counties; on census-counties-2022 it is nine planning regions, and the two
+   sets share no id at all. So: colour dd22's Connecticut BLUE and census
+   2022's Connecticut GREEN, park the camera over Hartford, and read the centre
+   pixel on every rendered frame across the swap. Every frame must be blue or
+   green — one authority's polygons or the other's, painted with that
+   authority's own colours.
+
+   Any other value is one of the three artifacts, and each has its own
+   signature:
+     · the theme's --no-data grey  → a frame with the wipe done and the repaint
+       not yet landed, OR one authority's polygons carrying the other's colours
+       (which cannot match an id here, so they fall through to grey)
+     · the map background         → clearTiles(), with nothing drawn at all
+   The pixel is read inside a 'render' listener, which is the only place the
+   drawing buffer is readable without preserveDrawingBuffer. */
+const seen = await page.evaluate(async ({ a, b }) => {
+  const BLUE = [0, 0, 255];
+  const GREEN = [0, 255, 0];
+  const CT_DD22 = ['09001', '09003', '09005', '09007', '09009', '09011', '09013', '09015'];
+  const CT_2022 = ['09110', '09120', '09130', '09140', '09150', '09160', '09170', '09180', '09190'];
+  const rgb = (c) => `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+  const paintOf = (ids, colour) => new Map(ids.map((id) => [id, rgb(colour)]));
+
+  const A2 = await window.kit.loadCountyIndex(a.url, { key: a.key });
+  const B2 = await window.kit.loadCountyIndex(b.url, { key: b.key });
+
+  // A fresh map, so no warm stack from the sections above can flatter the
+  // result: this is a cold change of authority, the case that used to blank.
+  const container = document.createElement('div');
+  Object.assign(container.style,
+    { position: 'absolute', left: '0', top: '0', width: '800px', height: '600px' });
+  document.body.appendChild(container);
+  const map = new window.maplibregl.Map({
+    container,
+    style: { version: 8, sources: {}, layers: [
+      { id: 'background', type: 'background', paint: { 'background-color': '#faf7f2' } }] },
+    center: [0, 0], zoom: 4, attributionControl: false, fadeDuration: 0,
+  });
+  await new Promise((r) => map.on('load', r));
+  const handle = window.kit.addCountyLayers(map, A2);
+
+  // Hartford, in the dummy Albers space the archives are laid out in.
+  const bb = A2.index.get('09003').bbox;
+  map.jumpTo({ center: [(bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2], zoom: 8 });
+  handle.recolor(paintOf(CT_DD22, BLUE));
+  await new Promise((r) => map.once('idle', r));
+
+  const canvas = map.getCanvas();
+  const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+  const buf = new Uint8Array(4);
+  const readCentre = () => {
+    // Device pixels, and readPixels' origin is the BOTTOM-left.
+    const x = Math.floor(canvas.width / 2);
+    const y = Math.floor(canvas.height / 2);
+    gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    return [buf[0], buf[1], buf[2]];
+  };
+  // ONLY valid inside a 'render' handler. A live map has no
+  // preserveDrawingBuffer — it taxes every frame, and ui/export.js sets it on
+  // its own throwaway map for exactly this reason — so a read taken between
+  // frames comes back BLACK. That is not a blank map; it is a wrong measurement,
+  // and it is the trap this whole section would otherwise fall into.
+  const readOnRender = () => new Promise((resolve) => {
+    const once = () => { map.off('render', once); resolve(readCentre()); };
+    map.on('render', once);
+    map.triggerRepaint();
+  });
+  const near = (px, c) => Math.abs(px[0] - c[0]) < 24 && Math.abs(px[1] - c[1]) < 24
+    && Math.abs(px[2] - c[2]) < 24;
+
+  const steadyBefore = await readOnRender();
+  const frames = [];
+  const onRender = () => { frames.push(readCentre()); };
+  map.on('render', onRender);
+  const result = await handle.swapVintage(B2, { colors: paintOf(CT_2022, GREEN) });
+  await new Promise((r) => map.once('idle', r));
+  await new Promise((r) => setTimeout(r, 400));
+  map.off('render', onRender);
+  const steadyAfter = await readOnRender();
+
+  const classify = (px) => (near(px, BLUE) ? 'blue' : near(px, GREEN) ? 'green'
+    : near(px, [204, 204, 204]) ? 'GREY'
+    : near(px, [250, 247, 242]) ? 'BACKGROUND' : 'other:' + px.join(','));
+  const tally = {};
+  for (const f of frames) { const k = classify(f); tally[k] = (tally[k] || 0) + 1; }
+
+  map.remove();
+  container.remove();
+  return {
+    steadyBefore: classify(steadyBefore),
+    steadyAfter: classify(steadyAfter),
+    frames: frames.length,
+    tally,
+    timedOut: result.timedOut,
+  };
+}, { a: A, b: B });
+
+check('the pixel probe is looking at what it thinks it is: Connecticut is blue '
+  + 'on dd22 before the swap and green on census 2022 after it',
+  seen.steadyBefore === 'blue' && seen.steadyAfter === 'green' && seen.timedOut === false,
+  JSON.stringify(seen));
+check('the swap was actually watched — frames were sampled, not zero',
+  seen.frames >= 3, `${seen.frames} rendered frames`);
+check('NOT ONE FRAME OF BLANK. clearTiles() showing the map background through '
+  + 'the composite is the artifact this release removes',
+  !seen.tally.BACKGROUND, JSON.stringify(seen.tally));
+check('NOT ONE FRAME OF GREY. That is either the feature-state wipe repainting '
+  + 'a frame late, or one authority\'s polygons wearing the other\'s numbers',
+  !seen.tally.GREY, JSON.stringify(seen.tally));
+check('every sampled frame is one authority or the other, and nothing else',
+  Object.keys(seen.tally).every((k) => k === 'blue' || k === 'green')
+  && (seen.tally.blue || 0) > 0 && (seen.tally.green || 0) > 0,
+  JSON.stringify(seen.tally));
 
 /* ── 5. The traps, asserted ──────────────────────────────────────────────────
    These two are the whole reason featureRef() and metadata:true exist.
@@ -508,27 +837,48 @@ const geo = await page.evaluate(async ({ county }) => {
       }
     }
   }
-  handle.swapVintage(await window.kit.loadCounties(2011));
+  const swapResult = await handle.swapVintage(await window.kit.loadCounties(2011),
+    { colors: new Map([[county, 'rgb(7, 8, 9)']]) });
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const afterSwapState = map.getFeatureState({ source: handle.sourceId, id: county });
 
-  const before = Object.keys(map.getStyle().sources).length;
-  handle.dispose();
-  const after = Object.keys(map.getStyle().sources).length;
-
-  return {
+  // Read the handle BEFORE dispose(). A disposed handle throws rather than
+  // answering with the stack it used to have (county.js § front) — which is
+  // itself worth asserting, below.
+  const snapshot = {
     tiled: handle.tiled,
     sourceLayers: handle.sourceLayers,
     featureRef: handle.featureRef(county),
     sourceRef: handle.sourceRef(),
     sourceTypes: handle.layerIds.map((id) =>
       style.sources[style.layers.find((l) => l.id === id).source].type),
+    stateSourceSeparate: handle.stateSourceId !== handle.sourceId,
+    canonicalIds: handle.layerIds,
+  };
+
+  const before = Object.keys(map.getStyle().sources).length;
+  handle.dispose();
+  const after = Object.keys(map.getStyle().sources).length;
+  let deadRead = null;
+  try { void handle.layers; } catch (err) { deadRead = err.message; }
+  // Teardown-shaped calls stay safe: a tooltip's own dispose() clears the hover
+  // through the handle, and the order the two disposals happen in must not
+  // matter.
+  let deadClear = null;
+  try { handle.setHover(null); handle.setSelected(null); } catch (err) { deadClear = err.message; }
+
+  return {
+    ...snapshot,
+    deadRead,
+    deadClear,
     layerSpecs,
     sourceCount: Object.keys(style.sources).length,
-    stateSourceSeparate: handle.stateSourceId !== handle.sourceId,
     refsHadSourceLayer: calls.some((c) => 'sourceLayer' in c.ref),
     refCount: calls.length,
     state: paintedState,
     swapCalls,
+    swapResult,
+    afterSwapState,
     disposedSources: before - after,
   };
 }, { county: COUNTY });
@@ -553,8 +903,29 @@ check('the paint still lands, addressed the old way',
 check('swapVintage() still uses setData twice and never setUrl',
   geo.swapCalls.filter((m) => m === 'setData').length === 2
   && !geo.swapCalls.includes('setUrl'), JSON.stringify(geo.swapCalls));
+check('THE CANONICAL SIX IDS ARE STILL THIS PATH\'S, unsuffixed — a TopoJSON '
+  + 'consumer has no buffering to need slots and must not be broken for one',
+  geo.canonicalIds.length === 6 && geo.canonicalIds.every((id) => !id.includes('#'))
+  && geo.canonicalIds[0] === 'sfsa-county-fill', JSON.stringify(geo.canonicalIds));
+check('it resolves like the tiled path — one shape for both, flipped and never '
+  + 'timed out, because setData needs nothing warmed',
+  geo.swapResult && geo.swapResult.flipped === true
+  && geo.swapResult.timedOut === false && geo.swapResult.superseded === false,
+  JSON.stringify(geo.swapResult));
+check('and the colours handed to the swap are on the new geometry in the SAME '
+  + 'task as the wipe — no frame of grey on this path either',
+  geo.afterSwapState && geo.afterSwapState.color === 'rgb(7, 8, 9)',
+  JSON.stringify(geo.afterSwapState));
 check('dispose() still removes both sources', geo.disposedSources === 2,
   `${geo.disposedSources} removed`);
+check('a DISPOSED handle refuses to answer about geometry it no longer draws — '
+  + 'loudly, because every answer becomes a layer id handed to MapLibre, where '
+  + 'a stale one is a silent no-op',
+  typeof geo.deadRead === 'string' && /has been disposed/.test(geo.deadRead),
+  JSON.stringify(geo.deadRead));
+check('...but clearing hover and selection on it is still safe, so a tooltip '
+  + 'disposed after the handle cannot throw',
+  geo.deadClear === null, JSON.stringify(geo.deadClear));
 
 /* ── 7. The demo, on the tiled path ──────────────────────────────────────────
    The integration test the two groups above cannot be: the real demo page, the

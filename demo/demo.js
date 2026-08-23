@@ -589,6 +589,25 @@ vintageSelect.addEventListener('change', () => {
   pushState();
 });
 
+/* WARM-ON-INTENT, the other half of a swap that feels immediate (county.js
+   § warmGeometry). A pointer arriving at this select, or focus landing on it, is
+   half a second of notice — which is about what an archive needs — so the tiles
+   are already in the map by the time the reader chooses. Tiled path only: the
+   TopoJSON path has one source and setData() to swap it.
+
+   Deliberately best-effort. A warm-up that fails costs a slower swap and
+   nothing else, so it must never reach the reader as an error. */
+function warmOtherVintage() {
+  if (!handle || !handle.tiled || transport !== 'pmtiles') return;
+  const other = (vintage === 'dd17') ? 'dd22' : 'dd17';
+  loadCountyIndex(BOUNDARY_INDEX_URLS[other], { key: other })
+    .then((c) => handle.warmGeometry(c))
+    .catch(() => { /* it will be fetched when it is actually needed */ });
+}
+for (const ev of ['pointerenter', 'focus']) {
+  vintageSelect.addEventListener(ev, warmOtherVintage);
+}
+
 const geometrySelect = $('demo-geometry');
 geometrySelect.value = geometryMode;
 geometrySelect.addEventListener('change', () => {
@@ -655,13 +674,13 @@ function groupIndex(id) {
   return sum % GROUP_FILLS.length;
 }
 
-function colorsForCurrentFill() {
+function colorsForCurrentFill(from = counties) {
   const colors = new Map();
-  if (!counties) return colors;
+  if (!from) return colors;
   if (fillMode !== 'none') {
     // The VALUE is a Feature on the TopoJSON path and a sidecar record on the
     // tiled one. Unused either way — only the key matters here.
-    counties.index.forEach((record, id) => {
+    from.index.forEach((record, id) => {
       colors.set(id, fillMode === 'single' ? GROUP_FILLS[0].color : GROUP_FILLS[groupIndex(id)].color);
     });
   }
@@ -785,10 +804,24 @@ async function loadVintage() {
       onClick: (id) => openCounty(id),
     });
   } else {
-    // The ONLY sanctioned vintage change: it wipes feature state first, so the
-    // footprints that differ between dd17 and dd22 cannot keep the old
-    // vintage's colour.
-    handle.swapVintage(counties);
+    // The ONLY sanctioned vintage change, and since v0.4.0 it is AWAITED and it
+    // carries the colours. On the tiled path it builds the arriving archive's
+    // own layers at zero opacity, paints them out of sight, and flips when they
+    // are really drawable — so this await is what says the new geometry is what
+    // the reader is looking at. Handing it the colours is what keeps the
+    // feature-state wipe and the repaint in one task: without them the map
+    // would show one frame of every county grey.
+    const swap = await handle.swapVintage(counties, {
+      colors: colorsForCurrentFill(counties),
+    });
+    if (token !== loadToken) return;        // a later change won while warming
+    if (swap.timedOut) {
+      // Not a failure — it flipped anyway, because the reader asked for this
+      // county set. Say so rather than letting a half-drawn first frame read as
+      // a broken map.
+      $('map-note').textContent = `Showing ${want} boundaries — the archive was `
+        + 'slow, so the first frame may still be filling in.';
+    }
   }
 
   // Re-point both camera helpers at the decoded geometry. counties.bounds is

@@ -1,24 +1,31 @@
 /* ============================================================================
-   Sustainable FSA house-style kit · county/county.js · v0.3.1
+   Sustainable FSA house-style kit · county/county.js · v0.4.0
    The FSA county composite: vintage selection, geometry decode, MapLibre
    layers, hover/selection state, and the pointer tooltip.
 
    ES module, no build step. Import it pinned to a release:
 
      import { loadCounties, addCountyLayers, vintageForYear }
-       from 'https://sustainable-fsa.com/style/v0.3.1/county/county.js';
+       from 'https://sustainable-fsa.com/style/v0.4.0/county/county.js';
 
    ==========================================================================
    TWO GEOMETRY PATHS, ONE LAYER CONTRACT
    ==========================================================================
    This module draws the composite from either of two sources, and everything
-   downstream of `addCountyLayers` — the six layer ids, the paint expressions,
+   downstream of `addCountyLayers` — the six layer ROLES, the paint expressions,
    the feature-state protocol, the handle's methods — is IDENTICAL on both.
    That is the whole design: an app switches paths by choosing a loader, not by
    learning a second API.
 
      TopoJSON (v0.1.0+)   loadCounties(year)      → a GeoJSON source
      Vector tiles (v0.3.0) loadCountyIndex(url)   → a PMTiles vector source
+
+   ONE THING IS NOT IDENTICAL, from v0.4.0: the layer ID STRINGS. The tiled
+   path holds more than one archive's geometry at a time — that is what makes a
+   change of authority arrive without a blank — so its layers carry a slot
+   suffix and the six canonical ids belong to the geojson path alone. Read ids
+   off `handle.layers`, which has existed for exactly this since v0.3.0, and
+   never hold one across a swap. § Layers has the whole story.
 
    The tiled path exists because a single simplified TopoJSON cannot be both
    small enough to boot with and detailed enough to compare boundary
@@ -677,7 +684,78 @@ export function countyCentroid(feature) {
    Order, per HOUSE-STYLE §7: county fills → county strokes → hover → state
    mesh → selection halo. Thin lines above fills, always; the selection halo
    sits above the state mesh so a selected county on a state line still reads
-   as selected. */
+   as selected.
+
+   ── SIX LAYERS PER STACK, AND MORE THAN ONE STACK (v0.4.0) ─────────────────
+   Those six ids used to be the whole story. On the tiled path they are now the
+   six ids of ONE STACK, a stack is one archive's geometry, and the map holds
+   more than one — because re-pointing a single vector source cannot change
+   authority without showing the reader a hole.
+
+   Measured, on lfp-explorer, switching a drought map from the 2025 Census
+   counties to the FSA LFP determination boundaries (local server, warm CDN):
+
+     t+0     the reader clicks
+     t+359   removeFeatureState() has run and setUrl() is in flight: the
+             OLD polygons, with NO colours on them          ~100 ms of grey
+     t+460   the app's recolour lands: the NEW dataset's numbers, still on the
+             OLD authority's polygons                       ~100 ms of a map
+                                                            that is 97% right
+     t+563   the TileJSON resolves, clearTiles() fires: NOTHING is drawn
+                                                           ~400 ms of blank
+     t+963   the new archive's tiles are up
+
+   All three are the same defect — a source cannot be two things at once — and
+   the middle one is the serious one. `setUrl()` does not clear tiles when it is
+   called; it clears them when the new TileJSON RESOLVES, which is hundreds of
+   milliseconds later, so an app that awaits the swap before painting (which
+   lfp-explorer does, deliberately, and says so in a comment) still paints one
+   dataset's numbers onto another authority's boundaries. That is the exact
+   misregistration this fleet treats as a wrong map.
+
+   So the swap became double-buffered: build the incoming archive's layers
+   FIRST, at zero opacity, colour them while nobody can see them, wait until
+   they are really drawable, and only then flip. Nothing is ever removed before
+   its replacement is on screen, and one `setPaintProperty` per layer in a
+   single task is the whole transition.
+
+   THREE FACTS THAT MAKE IT WORK, all of them measured rather than assumed:
+
+     · A layer at ZERO OPACITY loads its source's tiles. (A layer at
+       `visibility: none` does NOT — MapLibre's `isHidden()` takes it out of
+       `Style._updateSources`, so its source is never updated. That is why the
+       buffer is transparent and not hidden.)
+     · `map.isSourceLoaded()` answers TRUE for a source whose tile list is
+       still empty — a brand-new source, or one whose layers are all hidden.
+       It is therefore NOT a readiness test on its own; the source's own
+       `loaded()` (the TileJSON) has to be true first. Getting this wrong
+       flips instantly onto an empty archive, which looks exactly like the
+       blank this file exists to remove.
+     · Paint transitions default to 300 ms, so an un-zeroed opacity flip
+       CROSS-FADES: two archives half-visible over each other, the background
+       showing through both. Every opacity property below therefore declares a
+       zero-duration transition.
+
+   ── WHY THE LAYER IDS CARRY A SLOT SUFFIX ON THE TILED PATH ────────────────
+   Two stacks cannot share six ids. The front stack's layers are
+   `sfsa-county-fill#0`, `sfsa-county-line#0`, …; the next archive's are `#1`.
+   READ THEM OFF `handle.layers` — that is what it has been for since v0.3.0,
+   and on this path it is no longer optional.
+
+   The alternative — canonical ids for the front stack, suffixes for the buffer
+   — was rejected on purpose. A retired stack is transparent, not hidden, so it
+   still answers `queryRenderedFeatures`; a consumer holding the literal
+   `'sfsa-county-fill'` would have read the RIGHT geometry after an even number
+   of swaps and a plausible-looking wrong one after an odd number. Silent 50%
+   wrongness is worse than a loud break, and this kit has already shipped that
+   failure shape twice (the missing `sourceLayer`, the `['id']` filter). With
+   every id suffixed, a stale literal names no layer at all: MapLibre fires an
+   error event and `queryRenderedFeatures` answers `[]`.
+
+   THE GEOJSON PATH KEEPS THE CANONICAL SIX, unsuffixed. It has no buffering to
+   need them: `setData()` swaps geometry in place without a blank, so there is
+   nothing to fix and no reason to break a consumer that has been drawing
+   TopoJSON since v0.1.0.  */
 
 const LAYER = {
   fill: 'sfsa-county-fill',
@@ -687,6 +765,11 @@ const LAYER = {
   selectedCasing: 'sfsa-county-selected-casing',
   selected: 'sfsa-county-selected',
 };
+
+/** The six roles, bottom to top. Draw order, and the order every loop below
+    walks — so "the stack" means one thing in every function. */
+const ROLES = Object.freeze(['fill', 'line', 'hover', 'stateLine',
+  'selectedCasing', 'selected']);
 
 // Fallbacks for a page whose theme CSS has not applied yet. Restated light
 // values only — theme/sfsa-theme.css owns all of these.
@@ -728,173 +811,75 @@ const STATE_WIDTH = 1.2;
 // selection".
 const NO_SELECTION = '';
 
+// Zero, not omitted. See § THREE FACTS above: a paint property with the spec
+// default transition would cross-fade the flip over 300 ms.
+const NO_TRANSITION = Object.freeze({ duration: 0, delay: 0 });
+
+/**
+ * How many archives' geometry may be resident at once on the tiled path,
+ * counting the one on screen.
+ *
+ * TWO is the default because the second one is what makes going BACK instant:
+ * the retired stack keeps its tiles and keeps following the camera, so
+ * flipping between two authorities — the comparison these tilesets exist for —
+ * costs one paint property each way, forever, with no refetch.
+ *
+ * It is a ceiling at every instant, not just at rest. An archive arriving for a
+ * swap, or being warmed ahead of one, is trimmed INTO the cap as soon as it is
+ * built rather than once it lands — because a resident stack is a stack asking
+ * for tiles, and a cap that only held between transitions would not be a cap.
+ *
+ * It is not free, and the cost is the honest reason this is a knob. A retired
+ * stack is transparent, not hidden, so it goes on requesting tiles for the
+ * current view as the reader pans and zooms: one extra archive's worth of
+ * range reads per camera settle (~200 KB at national zoom on this family).
+ * `buffers: 1` gives that up and keeps the whole point — the swap is still
+ * blank-free, because the incoming stack is always built before the outgoing
+ * one is retired — at the price of a full warm-up every time.
+ */
+export const GEOMETRY_BUFFERS = 2;
+
+/**
+ * How long a buffered swap waits for the incoming archive before flipping to it
+ * anyway.
+ *
+ * It flips on timeout rather than giving up: the reader asked for a different
+ * county set, and leaving the old one on screen forever is a worse answer than
+ * the pre-v0.4.0 blank. `swapVintage()` reports it as `timedOut`, the same
+ * shape `captureCompositeMap()` uses for the same kind of ceiling — check it.
+ */
+export const SWAP_TIMEOUT_MS = 8000;
+
 /**
  * Add the county composite to a map. Call after `map.on('load')`.
  *
- * Takes EITHER kind of loader result and produces the same six layers with the
- * same ids and the same paint. The only externally visible difference is that
- * feature state on a vector source is addressed with a `sourceLayer` — which
- * is what `handle.featureRef()` is for, so a consumer never has to know.
+ * Takes EITHER kind of loader result. Both paths give the same six layer ROLES
+ * with the same paint and the same handle; on the tiled path the ids carry a
+ * slot suffix, because that path holds more than one archive at a time (see
+ * § Layers above). Read ids off `handle.layers`, never as literals.
  *
  * @param {any} map
  * @param {object} counties the resolved value of loadCounties() OR of
  *        loadCountyIndex()
- * @param {{before?: string, sourceId?: string, noDataColor?: string}} [opts]
+ * @param {{before?: string, sourceId?: string, noDataColor?: string,
+ *          buffers?: number, swapTimeoutMs?: number}} [opts]
  *        before: insert beneath this layer id (e.g. an app's label layer).
+ *        buffers / swapTimeoutMs: tiled path only — see GEOMETRY_BUFFERS and
+ *        SWAP_TIMEOUT_MS.
  * @returns {object} the layer handle — see the individual methods below.
  */
 export function addCountyLayers(map, counties, {
   before, sourceId = 'sfsa-counties', noDataColor,
+  buffers = GEOMETRY_BUFFERS, swapTimeoutMs = SWAP_TIMEOUT_MS,
 } = {}) {
   const tiled = !!(counties && counties.tiled);
-  const countyLayer = tiled ? counties.tiles.layers.counties : null;
-  const stateLayer = tiled ? counties.tiles.layers.states : null;
-  // On the tiled path the counties and the state mesh are two source-layers of
-  // ONE vector source, so there is no second source — and `stateSourceId`
-  // collapses onto `sourceId`, which `dispose()` below is already safe for.
-  const stateSourceId = tiled ? sourceId : sourceId + '-states';
+  // One stack is the floor: the geojson path swaps in place and never needs a
+  // second, and `buffers: 0` from a caller must not mean "draw nothing".
+  const cap = tiled ? Math.max(1, Math.floor(Number(buffers)) || 1) : 1;
 
-  /* ── Feature-state addressing ─────────────────────────────────────────────
-     A vector source requires `sourceLayer` on EVERY feature-state call, and a
-     geojson source must not carry one. Both forms are built here once and
-     exposed on the handle so that no consumer — and no test harness — hand-
-     rolls the object and gets it right on only one of the two paths.
-
-     AND IT DOES NOT THROW. All three call sites in MapLibre 5.18 read
-
-       : this.fire(new t.k(new Error("The sourceLayer parameter must be
-                                     provided for vector source types.")));
-
-     and then the statement ends. `Evented.fire` finishes with
-     `else t instanceof gt && console.error(t.error)`, so an app with no
-     'error' listener gets a console line and a NO-OP, an app WITH one gets
-     silence, and getFeatureState() returns undefined either way. The visible
-     result of forgetting `sourceLayer` is therefore a completely grey
-     choropleth — every county falling through to --no-data — with no
-     exception anywhere to catch. That is the same shape as the v0.2.1
-     selection-ring bug, which is why this is a helper and a gate rather than a
-     comment.  */
-  const sourceRef = tiled
-    ? { source: sourceId, sourceLayer: countyLayer }
-    : { source: sourceId };
-  const featureRef = (id) => (tiled
-    ? { source: sourceId, sourceLayer: countyLayer, id: String(id) }
-    : { source: sourceId, id: String(id) });
-
-  // `source-layer` is mandatory over a vector source and forbidden over a
-  // geojson one, so every layer spec below spreads this. `{...null}` is `{}`.
-  const on = (layerName) => (tiled ? { 'source-layer': layerName } : null);
-
-  if (tiled) {
-    registerTileProtocol();
-    map.addSource(sourceId, {
-      type: 'vector',
-      // `url`, and no minzoom/maxzoom/bounds beside it — see archiveRef().
-      url: archiveRef(counties.tiles.url),
-      // promoteId lifts properties.id to feature.id so setFeatureState() and
-      // ['feature-state', …] expressions key on the 5-CHARACTER FSA STRING.
-      // MVT features carry NO id of their own here — the producer deliberately
-      // keeps the id a string PROPERTY, because MVT feature ids are uint64 and
-      // '01001' would arrive as 1001 — so without this there is nothing to key
-      // on at all. Object form, not the bare string: the states source-layer
-      // has no properties, and naming the layer says which one is meant.
-      //
-      // The sidecar's minzoom/maxzoom are still read (into `counties.tiles`)
-      // and its `extent` is deliberately NOT: MapLibre reads each tile's
-      // extent from the MVT layer header, so a sidecar that misreports it —
-      // and this family does, claiming 8192 where z0-z14 are 4096 — cannot
-      // affect rendering. Nothing here should ever wire that field up.
-      promoteId: { [countyLayer]: 'id' },
-    });
-  } else {
-    map.addSource(sourceId, {
-      type: 'geojson',
-      data: counties.fc,
-      // promoteId lifts properties.id to feature.id so setFeatureState() and
-      // ['feature-state', …] expressions key on the 5-CHARACTER FSA STRING.
-      // Without it MapLibre assigns its own numeric ids and every join in the
-      // app is against a number that means nothing.
-      promoteId: 'id',
-    });
-    map.addSource(stateSourceId, {
-      type: 'geojson',
-      // topojson.mesh() returns a bare MultiLineString geometry; wrap it,
-      // because a geojson source's `data` is specced as a Feature or
-      // FeatureCollection.
-      data: { type: 'Feature', geometry: counties.statesMesh, properties: {} },
-    });
-  }
-
-  // WHY THE SELECTION FILTERS BELOW COMPARE ['get', 'id'] AND NOT ['id'],
-  // on BOTH paths. promoteId does not make ['id'] usable in a FILTER: the
-  // feature-state map keeps the string, but the tile encoder behind the filter
-  // path coerces a numeric-looking id to a NUMBER — '01001' becomes 1001,
-  // leading zero and all — so `['==', ['id'], '01001']` matches nothing, and
-  // `['to-string', ['id']]` does not recover it either ('1001' is not '01001').
-  // Every FSA id is numeric-looking, so a filter keyed on ['id'] silently never
-  // matches ANY selection. This cost v0.2.1 a release; see CHANGELOG.md. The
-  // fix is to compare the PROPERTY, which is a string in the TopoJSON and a
-  // string in the MVT. Guardrail 10 (AGENTS.md), enforced against MapLibre
-  // itself, which does the forbidden parseInt internally.
-
-  // Every paint value below that comes from a token is re-resolved by
-  // applyThemePaints(). GL paints cannot read CSS custom properties.
-  map.addLayer({
-    id: LAYER.fill,
-    type: 'fill',
-    source: sourceId,
-    ...on(countyLayer),
-    paint: { 'fill-color': fillColorExpr(noDataColor) },
-  }, before);
-
-  map.addLayer({
-    id: LAYER.line,
-    type: 'line',
-    source: sourceId,
-    ...on(countyLayer),
-    paint: countyLinePaint(),
-  }, before);
-
-  map.addLayer({
-    id: LAYER.hover,
-    type: 'line',
-    source: sourceId,
-    ...on(countyLayer),
-    paint: hoverPaint(),
-  }, before);
-
-  map.addLayer({
-    id: LAYER.stateLine,
-    type: 'line',
-    source: stateSourceId,
-    ...on(stateLayer),
-    layout: { 'line-join': 'round', 'line-cap': 'round' },
-    paint: statePaint(),
-  }, before);
-
-  // The selection is TWO line layers: a light casing underneath, the ring on
-  // top. A single ring is unreadable where it crosses a fill of similar
-  // lightness, and the choropleth's colors are not knowable in advance — the
-  // casing guarantees a boundary between ring and fill whatever is beneath it.
-  map.addLayer({
-    id: LAYER.selectedCasing,
-    type: 'line',
-    source: sourceId,
-    ...on(countyLayer),
-    filter: ['==', ['get', 'id'], NO_SELECTION],
-    paint: casingPaint(),
-  }, before);
-
-  map.addLayer({
-    id: LAYER.selected,
-    type: 'line',
-    source: sourceId,
-    ...on(countyLayer),
-    filter: ['==', ['get', 'id'], NO_SELECTION],
-    paint: ringPaint(),
-  }, before);
-
-  /* ── paint builders ───────────────────────────────────────────────────── */
+  /* ── paint builders ───────────────────────────────────────────────────────
+     Every value here that comes from a token is re-resolved by
+     applyThemePaints(). GL paints cannot read CSS custom properties. */
 
   function fillColorExpr(noData) {
     return ['coalesce', ['feature-state', 'color'], noData ?? token('--no-data')];
@@ -936,13 +921,37 @@ export function addCountyLayers(map, counties, {
     return { 'line-color': token('--selection-ring'), 'line-width': RING_WIDTH };
   }
 
-  /* ── state ────────────────────────────────────────────────────────────── */
+  /* ── Showing and hiding a whole stack ─────────────────────────────────────
+     ONE property per layer, and it is opacity rather than visibility for the
+     reason in § THREE FACTS: a hidden layer's source is never updated, so a
+     hidden buffer would not be warm and the flip would blank exactly as before.
 
-  let hoverId = null;
-  let selectedId = null;
-  let raf = 0;
-  let pendingColors = null;
+     `shownOpacity` is a FUNCTION and not a constant 1 because the hover layer's
+     opacity is an expression — the halo is drawn by feature state — and
+     restoring it as `1` would light up every county's hover stroke at once. */
+  const opacityProp = (role) => (role === 'fill' ? 'fill-opacity' : 'line-opacity');
+  const shownOpacity = (role) => (role === 'hover'
+    ? hoverPaint()['line-opacity'] : 1);
+
+  /* ── Handle-level state ───────────────────────────────────────────────────
+     What OUTLIVES a stack: the selection, the hover, and the last colours the
+     app asked for. A buffer has to arrive already carrying all three, or the
+     flip would show a frame with no choropleth and no ring — which is the grey
+     flash, moved rather than fixed. */
   let disposed = false;
+  let selectedId = null;
+  let hoverId = null;
+  let lastColors = null;
+  let pendingColors = null;
+  let raf = 0;
+  let slotSeq = -1;
+  let swapSeq = 0;
+  // The stack a swap in flight will flip to. Held so recolor() paints what is
+  // ABOUT to be on screen rather than what is leaving, and so the LRU cannot
+  // evict the archive the reader is waiting for.
+  let incoming = null;
+  // Most-recently-fronted first. stacks[0] IS the front, always.
+  const stacks = [];
 
   const rAF = (typeof requestAnimationFrame === 'function')
     ? requestAnimationFrame : ((fn) => setTimeout(fn, 16));
@@ -956,46 +965,501 @@ export function addCountyLayers(map, counties, {
     return Object.entries(colors);
   }
 
+  /**
+   * The front stack — the geometry on screen.
+   *
+   * THROWS after dispose(), rather than answering with the stack it used to
+   * have. Every reader below turns its answer into a source id or a layer id
+   * and hands it to MapLibre, where a stale id is the silent no-op this whole
+   * module is arranged to prevent; a use-after-dispose deserves a sentence, not
+   * a grey map. The two calls that are part of TEARDOWN rather than of asking a
+   * question — setHover(null), setSelected(null), which is what a tooltip's own
+   * dispose() does — no-op instead, so the order two disposals happen in cannot
+   * matter.
+   */
+  function front() {
+    const s = stacks[0];
+    if (!s) {
+      throw new Error('[sfsa/county] this county handle has been disposed — its '
+        + 'layers and sources are gone, so there is no geometry left for it to '
+        + 'answer about. Call addCountyLayers() again for a new one.');
+    }
+    return s;
+  }
+
+  /**
+   * What identifies an archive, and therefore a stack.
+   *
+   * The TILE URL, not `counties.key` — the key is a label the CALLER chose and
+   * may be null, while two sidecars naming the same archive really are the same
+   * geometry and must share one stack rather than quietly doubling it.
+   */
+  const stackKeyOf = (c) => (tiled ? String(c.tiles.url) : 'geojson');
+
+  /**
+   * Where a new stack's layers go: directly beneath the lowest county layer
+   * already on the map, so every stack stays one contiguous block at the bottom
+   * of the county group and an app layer inserted ABOVE the composite stays
+   * above it after a swap.
+   *
+   * (An app layer anchored to a specific stack's id — `map.addLayer(spec,
+   * handle.layers.selectedCasing)` — is anchored to THAT stack, and a swap
+   * leaves it where it is. Re-anchor it against the new `handle.layers` from
+   * an onFlip caller if the relative order matters.)
+   */
+  function anchorFor() {
+    if (!stacks.length) return before;
+    const mine = new Set();
+    for (const s of stacks) for (const id of s.layerIds) mine.add(id);
+    for (const l of (map.getStyle().layers || [])) if (mine.has(l.id)) return l.id;
+    return before;
+  }
+
+  /**
+   * Build one archive's source(s) and six layers, transparent unless told
+   * otherwise, and push it onto the registry.
+   *
+   * @param {object} c a loader result
+   * @param {boolean} visible true only for the first stack, which has nothing
+   *        to hide behind
+   * @returns {object} the stack
+   */
+  function buildStack(c, visible) {
+    const slot = (slotSeq += 1);
+    const suffix = tiled ? '#' + slot : '';
+    const sid = sourceId + suffix;
+    const countyLayer = tiled ? c.tiles.layers.counties : null;
+    const stateLayer = tiled ? c.tiles.layers.states : null;
+    // On the tiled path the counties and the state mesh are two source-layers
+    // of ONE vector source, so there is no second source — and `stateSourceId`
+    // collapses onto `sourceId`, which dispose() below is already safe for.
+    const stateSid = tiled ? sid : sid + '-states';
+
+    /* ── Feature-state addressing ───────────────────────────────────────────
+       A vector source requires `sourceLayer` on EVERY feature-state call, and a
+       geojson source must not carry one. Both forms are built here once and
+       exposed on the handle so that no consumer — and no test harness — hand-
+       rolls the object and gets it right on only one of the two paths.
+
+       AND IT DOES NOT THROW. All three call sites in MapLibre 5.18 read
+
+         : this.fire(new t.k(new Error("The sourceLayer parameter must be
+                                       provided for vector source types.")));
+
+       and then the statement ends. `Evented.fire` finishes with
+       `else t instanceof gt && console.error(t.error)`, so an app with no
+       'error' listener gets a console line and a NO-OP, an app WITH one gets
+       silence, and getFeatureState() returns undefined either way. The visible
+       result of forgetting `sourceLayer` is therefore a completely grey
+       choropleth — every county falling through to --no-data — with no
+       exception anywhere to catch. That is the same shape as the v0.2.1
+       selection-ring bug, which is why this is a helper and a gate rather than
+       a comment.  */
+    const sourceRef = tiled
+      ? { source: sid, sourceLayer: countyLayer }
+      : { source: sid };
+    const featureRef = (id) => (tiled
+      ? { source: sid, sourceLayer: countyLayer, id: String(id) }
+      : { source: sid, id: String(id) });
+
+    // `source-layer` is mandatory over a vector source and forbidden over a
+    // geojson one, so every layer spec below spreads this. `{...null}` is `{}`.
+    const on = (layerName) => (tiled ? { 'source-layer': layerName } : null);
+
+    const ids = {};
+    for (const role of ROLES) ids[role] = LAYER[role] + suffix;
+
+    if (tiled) {
+      registerTileProtocol();
+      map.addSource(sid, {
+        type: 'vector',
+        // `url`, and no minzoom/maxzoom/bounds beside it — see archiveRef().
+        url: archiveRef(c.tiles.url),
+        // promoteId lifts properties.id to feature.id so setFeatureState() and
+        // ['feature-state', …] expressions key on the 5-CHARACTER FSA STRING.
+        // MVT features carry NO id of their own here — the producer
+        // deliberately keeps the id a string PROPERTY, because MVT feature ids
+        // are uint64 and '01001' would arrive as 1001 — so without this there
+        // is nothing to key on at all. Object form, not the bare string: the
+        // states source-layer has no properties, and naming the layer says
+        // which one is meant.
+        //
+        // The sidecar's minzoom/maxzoom are still read (into `counties.tiles`)
+        // and its `extent` is deliberately NOT: MapLibre reads each tile's
+        // extent from the MVT layer header, so a sidecar that misreports it —
+        // and this family does, claiming 8192 where z0-z14 are 4096 — cannot
+        // affect rendering. Nothing here should ever wire that field up.
+        promoteId: { [countyLayer]: 'id' },
+      });
+    } else {
+      map.addSource(sid, {
+        type: 'geojson',
+        data: c.fc,
+        // promoteId lifts properties.id to feature.id so setFeatureState() and
+        // ['feature-state', …] expressions key on the 5-CHARACTER FSA STRING.
+        // Without it MapLibre assigns its own numeric ids and every join in the
+        // app is against a number that means nothing.
+        promoteId: 'id',
+      });
+      map.addSource(stateSid, {
+        type: 'geojson',
+        // topojson.mesh() returns a bare MultiLineString geometry; wrap it,
+        // because a geojson source's `data` is specced as a Feature or
+        // FeatureCollection.
+        data: { type: 'Feature', geometry: c.statesMesh, properties: {} },
+      });
+    }
+
+    // WHY THE SELECTION FILTERS BELOW COMPARE ['get', 'id'] AND NOT ['id'],
+    // on BOTH paths. promoteId does not make ['id'] usable in a FILTER: the
+    // feature-state map keeps the string, but the tile encoder behind the
+    // filter path coerces a numeric-looking id to a NUMBER — '01001' becomes
+    // 1001, leading zero and all — so `['==', ['id'], '01001']` matches
+    // nothing, and `['to-string', ['id']]` does not recover it either ('1001'
+    // is not '01001'). Every FSA id is numeric-looking, so a filter keyed on
+    // ['id'] silently never matches ANY selection. This cost v0.2.1 a release;
+    // see CHANGELOG.md. The fix is to compare the PROPERTY, which is a string
+    // in the TopoJSON and a string in the MVT. Guardrail 10 (AGENTS.md),
+    // enforced against MapLibre itself, which does the forbidden parseInt
+    // internally.
+    const anchor = anchorFor();
+    const dim = (role) => ({
+      [opacityProp(role)]: visible ? shownOpacity(role) : 0,
+      [opacityProp(role) + '-transition']: NO_TRANSITION,
+    });
+    const selFilter = ['==', ['get', 'id'],
+      (selectedId != null && c.index.has(selectedId)) ? selectedId : NO_SELECTION];
+
+    map.addLayer({
+      id: ids.fill,
+      type: 'fill',
+      source: sid,
+      ...on(countyLayer),
+      paint: { 'fill-color': fillColorExpr(noDataColor), ...dim('fill') },
+    }, anchor);
+
+    map.addLayer({
+      id: ids.line,
+      type: 'line',
+      source: sid,
+      ...on(countyLayer),
+      paint: { ...countyLinePaint(), ...dim('line') },
+    }, anchor);
+
+    map.addLayer({
+      id: ids.hover,
+      type: 'line',
+      source: sid,
+      ...on(countyLayer),
+      paint: { ...hoverPaint(), ...dim('hover') },
+    }, anchor);
+
+    map.addLayer({
+      id: ids.stateLine,
+      type: 'line',
+      source: stateSid,
+      ...on(stateLayer),
+      layout: { 'line-join': 'round', 'line-cap': 'round' },
+      paint: { ...statePaint(), ...dim('stateLine') },
+    }, anchor);
+
+    // The selection is TWO line layers: a light casing underneath, the ring on
+    // top. A single ring is unreadable where it crosses a fill of similar
+    // lightness, and the choropleth's colors are not knowable in advance — the
+    // casing guarantees a boundary between ring and fill whatever is beneath it.
+    map.addLayer({
+      id: ids.selectedCasing,
+      type: 'line',
+      source: sid,
+      ...on(countyLayer),
+      filter: selFilter,
+      paint: { ...casingPaint(), ...dim('selectedCasing') },
+    }, anchor);
+
+    map.addLayer({
+      id: ids.selected,
+      type: 'line',
+      source: sid,
+      ...on(countyLayer),
+      filter: selFilter,
+      paint: { ...ringPaint(), ...dim('selected') },
+    }, anchor);
+
+    const stack = {
+      key: stackKeyOf(c),
+      counties: c,
+      slot,
+      sourceId: sid,
+      stateSourceId: stateSid,
+      sourceLayers: Object.freeze({ counties: countyLayer, states: stateLayer }),
+      sourceRef,
+      featureRef,
+      layers: Object.freeze({ ...ids }),
+      layerIds: ROLES.map((role) => ids[role]),
+      shown: !!visible,
+      alive: true,
+
+      /** Reveal or retire the whole stack. One task, no transitions. */
+      show(on2) {
+        stack.shown = !!on2;
+        for (const role of ROLES) {
+          map.setPaintProperty(stack.layers[role], opacityProp(role),
+            on2 ? shownOpacity(role) : 0);
+        }
+      },
+
+      /** Re-resolve every token-derived paint for this stack, preserving
+          whether it is the one being shown. */
+      applyPaints() {
+        map.setPaintProperty(stack.layers.fill, 'fill-color',
+          fillColorExpr(noDataColor));
+        const line = countyLinePaint();
+        map.setPaintProperty(stack.layers.line, 'line-color', line['line-color']);
+        map.setPaintProperty(stack.layers.line, 'line-width', line['line-width']);
+        map.setPaintProperty(stack.layers.hover, 'line-color',
+          hoverPaint()['line-color']);
+        map.setPaintProperty(stack.layers.stateLine, 'line-color',
+          statePaint()['line-color']);
+        const casing = casingPaint();
+        map.setPaintProperty(stack.layers.selectedCasing, 'line-color',
+          casing['line-color']);
+        map.setPaintProperty(stack.layers.selectedCasing, 'line-width',
+          casing['line-width']);
+        map.setPaintProperty(stack.layers.selected, 'line-color',
+          ringPaint()['line-color']);
+        // hoverPaint() carries a line-opacity, and re-applying it to a RETIRED
+        // stack would light it up behind the front one.
+        stack.show(stack.shown);
+      },
+
+      /**
+       * Put the whole feature-state picture on this stack in ONE task: the
+       * wipe, the colours, and the hover halo.
+       *
+       * The wipe and the colours cannot be two tasks. Feature state is keyed by
+       * id and survives both setData() and setUrl(), so a stale id would keep
+       * the previous authority's colour — but a wipe whose repaint lands a frame
+       * later is a frame of every county grey, which is flash #1 in the table at
+       * the top of this section. One removeFeatureState, then one setFeatureState
+       * per entry, then done.
+       */
+      applyState(colors, hover) {
+        map.removeFeatureState(sourceRef);
+        for (const [id, color] of entries(colors)) {
+          if (color == null) continue;         // let it fall through to --no-data
+          map.setFeatureState(featureRef(id), { color });
+        }
+        if (hover) map.setFeatureState(featureRef(hover), { hover: true });
+      },
+
+      /** The selection ring, on this stack. A county the stack has no polygon
+          for cannot be ringed — its ring would hang over whatever polygon now
+          covers that ground. */
+      applySelection(id) {
+        const has = id != null && stack.counties.index.has(id);
+        const f = ['==', ['get', 'id'], has ? id : NO_SELECTION];
+        map.setFilter(stack.layers.selectedCasing, f);
+        map.setFilter(stack.layers.selected, f);
+      },
+
+      /** Remove every layer and source this stack added. */
+      dispose() {
+        stack.alive = false;
+        for (const id of stack.layerIds) {
+          if (map.getLayer(id)) map.removeLayer(id);
+        }
+        if (map.getSource(sid)) map.removeSource(sid);
+        // On the tiled path stateSid IS sid, so the guard above has already
+        // taken it and this is a no-op. Deliberately not branched: the guard is
+        // the branch.
+        if (map.getSource(stateSid)) map.removeSource(stateSid);
+      },
+    };
+
+    stacks.push(stack);
+    return stack;
+  }
+
+  /** The resident stack for this archive, or a new transparent one. */
+  function ensureStack(c) {
+    const key = stackKeyOf(c);
+    const hit = stacks.find((s) => s.key === key);
+    if (hit) {
+      // Same archive, possibly a fresher sidecar object. The index and names
+      // are what the handle answers with, so take the new record.
+      hit.counties = c;
+      return hit;
+    }
+    return buildStack(c, false);
+  }
+
+  /**
+   * Retire whatever the cap no longer allows, coldest first.
+   *
+   * `stacks` is in MRU order, so the tail is the coldest — and the two things
+   * that can never be retired are the front (it is what is on screen) and the
+   * archive a swap is waiting on (the reader is watching a pill that promises
+   * it).
+   */
+  function trim() {
+    for (let i = stacks.length - 1; i >= 1 && stacks.length > cap; i -= 1) {
+      const victim = stacks[i];
+      if (victim === incoming) continue;
+      stacks.splice(i, 1);
+      victim.dispose();
+    }
+  }
+
+  /** Make `s` the front, and trim. */
+  function promote(s) {
+    const at = stacks.indexOf(s);
+    if (at > 0) stacks.splice(at, 1);
+    if (at !== 0) stacks.unshift(s);
+    trim();
+  }
+
+  /**
+   * Mark a stack as recently WANTED without putting it on screen: it moves to
+   * directly behind the front, and the trim then evicts something colder.
+   *
+   * This is the difference between a warm-up that works and one that undoes
+   * itself. A new stack is pushed to the TAIL of the MRU list, which is exactly
+   * where trim() looks first — so warming an archive while the cap was already
+   * full used to dispose the archive it had just fetched, leaving the resident
+   * set unchanged and the next swap as cold as if nothing had been warmed. The
+   * gate caught it as three residents under a cap of two, which is the same bug
+   * seen a moment before the eviction landed.
+   */
+  function touch(s) {
+    const at = stacks.indexOf(s);
+    if (at > 1) {
+      stacks.splice(at, 1);
+      stacks.splice(1, 0, s);
+    }
+    trim();
+  }
+
+  /**
+   * Is this stack really drawable?
+   *
+   * Both halves are load-bearing, and the second is the trap: `isSourceLoaded()`
+   * asks the source CACHE whether every tile it holds has loaded, and a source
+   * whose TileJSON has not resolved holds none — so it answers true for an
+   * archive that has not been touched yet. Flipping on that alone is flipping
+   * onto nothing.
+   */
+  function sourceReady(s) {
+    if (!s || !s.alive || disposed) return false;
+    const src = map.getSource(s.sourceId);
+    if (!src) return false;
+    if (typeof src.loaded === 'function' && !src.loaded()) return false;
+    return map.isSourceLoaded(s.sourceId);
+  }
+
+  /** How many county polygons this stack is actually drawing right now. */
+  function drawn(s) {
+    if (!s || !map.getLayer(s.layers.fill)) return 0;
+    return map.queryRenderedFeatures({ layers: [s.layers.fill] }).length;
+  }
+
+  /**
+   * Resolve once `s` can be flipped to, or false on the ceiling.
+   *
+   * Polled on animation frames rather than driven by 'sourcedata', because the
+   * condition is a conjunction over two objects and MapLibre fires that event
+   * for reasons unrelated to either. The poll costs two boolean reads a frame
+   * until the source is ready, and one queryRenderedFeatures after it — not on
+   * every frame, only once the tiles claim to be in.
+   *
+   * THE FEATURE COUNT IS A CONFIRMATION, NOT THE TEST. It has to be allowed to
+   * be zero: a reader parked over open ocean has no county in the viewport, and
+   * a swap that refused to complete there would hang until the ceiling. So zero
+   * is accepted when the OUTGOING stack draws nothing either — same camera, same
+   * answer, nothing to do with the incoming archive.
+   */
+  function waitDrawable(s, ms) {
+    return new Promise((resolve) => {
+      let done = false;
+      let poll = 0;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (poll) cancelRAF(poll);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), Math.max(0, ms));
+      const tick = () => {
+        if (done) return;
+        if (!s.alive || disposed) { finish(false); return; }
+        if (sourceReady(s)) {
+          // One frame, so the buckets this stack just parsed have been through
+          // a render before the reader is shown them.
+          poll = rAF(() => {
+            if (done) return;
+            if (drawn(s) > 0 || drawn(front()) === 0) { finish(true); return; }
+            poll = rAF(tick);
+          });
+          return;
+        }
+        poll = rAF(tick);
+      };
+      tick();
+    });
+  }
+
   function flushColors() {
     raf = 0;
     const colors = pendingColors;
     pendingColors = null;
     if (disposed || !colors) return;
-    // One wipe, then one set per entry. Clearing per-id instead would mean a
-    // removeFeatureState call for every county that dropped out of the data
-    // between renders — and the app does not know which those are.
-    map.removeFeatureState(sourceRef);
-    for (const [id, color] of entries(colors)) {
-      if (color == null) continue;           // let it fall through to --no-data
-      map.setFeatureState(featureRef(id), { color });
-    }
-    // The wipe above takes `hover` with it — it is feature state too. Re-apply
-    // it, or the county under the cursor loses its halo on every recolor.
-    if (hoverId) map.setFeatureState(featureRef(hoverId), { hover: true });
+    // The INCOMING stack when a swap is in flight, the front otherwise. Never
+    // both: painting the outgoing geometry with the arriving dataset's numbers
+    // is the 97%-right map in the table at the top of this section, and the
+    // whole point of buffering is that nobody ever sees it.
+    const target = incoming || front();
+    if (!target) return;
+    target.applyState(colors, hoverId);
   }
 
+  // The first stack is the only one that has nothing to hide behind.
+  buildStack(counties, true);
+
   const handle = {
-    counties,
-    sourceId,
-    stateSourceId,
     /** Which geometry path this handle owns. */
     tiled,
+
+    /** The loader result the FRONT stack is drawing. Replaced by a swap. */
+    get counties() { return front().counties; },
+
+    /** The front stack's source id. A swap changes it on the tiled path — read
+        it, never remember it. */
+    get sourceId() { return front().sourceId; },
+    get stateSourceId() { return front().stateSourceId; },
+
     /** Source-layer names, or nulls on the geojson path. */
-    sourceLayers: Object.freeze({ counties: countyLayer, states: stateLayer }),
+    get sourceLayers() { return front().sourceLayers; },
+
     /**
-     * The layer ids BY ROLE, so an app inserting its own layer can anchor to
-     * one by name instead of hardcoding a string: an overlay that belongs under
-     * the selection ring goes in with
+     * The layer ids BY ROLE, for the geometry ON SCREEN, so an app inserting its
+     * own layer can anchor to one by name instead of hardcoding a string:
      * `map.addLayer(spec, handle.layers.selectedCasing)`.
+     *
+     * ON THE TILED PATH THESE MOVE. The map holds one stack per resident
+     * archive and the ids carry a slot suffix (§ Layers); a literal
+     * 'sfsa-county-fill' names no layer on this path at all. Read this
+     * property at the moment of use — a value captured before a swap is a
+     * value for geometry the reader is no longer looking at.
      */
-    layers: Object.freeze({ ...LAYER }),
-    // Draw order, bottom to top.
-    layerIds: [LAYER.fill, LAYER.line, LAYER.hover, LAYER.stateLine,
-      LAYER.selectedCasing, LAYER.selected],
+    get layers() { return front().layers; },
+
+    /** Draw order of the front stack, bottom to top. */
+    get layerIds() { return front().layerIds.slice(); },
 
     /**
      * The `{source, [sourceLayer], id}` object MapLibre's feature-state calls
-     * want, built for whichever path this handle owns.
+     * want, built for whichever path this handle owns and for whichever stack
+     * is on screen.
      *
      * USE THIS RATHER THAN BUILDING ONE. A vector source needs `sourceLayer`
      * and a geojson source must not have it, so a hand-rolled object is
@@ -1009,14 +1473,30 @@ export function addCountyLayers(map, counties, {
      * @param {string} id a 5-character FSA county id
      * @returns {{source: string, sourceLayer?: string, id: string}}
      */
-    featureRef,
+    featureRef(id) { return front().featureRef(id); },
 
     /**
      * The same, without an id: what `removeFeatureState()` wants to wipe this
      * handle's whole county layer.
      * @returns {{source: string, sourceLayer?: string}}
      */
-    sourceRef() { return sourceRef; },
+    sourceRef() { return front().sourceRef; },
+
+    /**
+     * What geometry is resident, for a harness or a debug readout: the archive
+     * on screen, every archive still holding tiles, and the cap.
+     *
+     * @returns {{front: string, resident: string[], cap: number,
+     *            pending: string|null}}
+     */
+    geometry() {
+      return {
+        front: front().key,
+        resident: stacks.map((s) => s.key),
+        cap,
+        pending: incoming ? incoming.key : null,
+      };
+    },
 
     /**
      * Paint the choropleth. Coalesced to one flush per animation frame — a
@@ -1025,32 +1505,48 @@ export function addCountyLayers(map, counties, {
      * A queued payload is REPLACED, not merged: each call is the complete
      * picture.
      *
+     * WHILE A SWAP IS IN FLIGHT THIS PAINTS THE INCOMING ARCHIVE, not the one
+     * on screen — see flushColors(). The colours an app computes for a new
+     * dataset belong to the geometry that dataset was computed against, and the
+     * outgoing stack must keep the last picture that was true until it is
+     * retired.
+     *
      * @param {Map<string, string>|object|Array} colors id → CSS color. An id
      *        absent from the map falls through to --no-data.
-     * @returns {string[]} ids with no polygon in the CURRENT vintage —
-     *          reported, never swallowed (see the design rule up top). Expect
+     * @returns {string[]} ids with no polygon in the geometry these colours are
+     *          FOR — the incoming archive mid-swap, the front otherwise.
+     *          Reported, never swallowed (see the design rule up top). Expect
      *          entries here for data-only territories; investigate any others,
      *          because that is what a FIPS-keyed join looks like.
      */
     recolor(colors) {
+      const against = (incoming || front()).counties;
       const unmatched = [];
       for (const [id] of entries(colors)) {
-        if (!handle.counties.index.has(String(id))) unmatched.push(String(id));
+        if (!against.index.has(String(id))) unmatched.push(String(id));
       }
+      lastColors = colors;
       pendingColors = colors;
       if (!raf) raf = rAF(flushColors);
       return unmatched;
     },
 
     /**
-     * Swap to other geometry in place — the ONLY sanctioned way to change
+     * Bring other geometry on screen — the ONLY sanctioned way to change
      * vintage, or, on the tiled path, to change authority.
      *
-     * Neither setData() nor setUrl() clears feature-state, and state is keyed
-     * by id: the eight footprints that changed between dd17 and dd22 would keep
-     * the OLD vintage's color, and the last hovered county would keep its halo
-     * forever. So: removeFeatureState FIRST, then re-point the source, then let
-     * the app recolor.
+     * ON THE TILED PATH THIS IS DOUBLE-BUFFERED AND ASYNCHRONOUS. The incoming
+     * archive gets its own source and its own six layers at zero opacity, is
+     * given the colours and the selection before anyone can see it, and is
+     * flipped to only once it is really drawable. The outgoing stack keeps
+     * drawing the last true picture until that instant, and is then retired —
+     * kept resident, so going back is a paint property rather than a download,
+     * until the `buffers` cap pushes it out. AWAIT IT: the promise resolving is
+     * what says the new authority is what the reader is looking at.
+     *
+     * ON THE GEOJSON PATH it is the same one-task setData() it always was, with
+     * the feature-state wipe and the recolour fused so no frame of grey escapes.
+     * The returned promise is already resolved.
      *
      * @param {object} counties2 another result from the SAME loader — a
      *        loadCounties() result on the geojson path, a loadCountyIndex() one
@@ -1058,8 +1554,20 @@ export function addCountyLayers(map, counties, {
      *        type is fixed when it is created, and a setData() against a vector
      *        source (or the reverse) fails in MapLibre's internals with nothing
      *        on screen to say why.
+     * @param {{colors?: Map<string, string>|object|Array, timeoutMs?: number}}
+     *        [opts] colors: what to paint the arriving geometry with, applied
+     *        while it is still invisible. Omit it and the last colours this
+     *        handle was given are re-used, which is right for a pure vintage
+     *        change and wrong for a change of dataset — pass them.
+     * @returns {Promise<{flipped: boolean, key: string, timedOut: boolean,
+     *          reused: boolean, superseded: boolean}>}
+     *          `timedOut` means it flipped on the ceiling rather than on
+     *          evidence, so the first frame may be incomplete — check it, the
+     *          way captureCompositeMap()'s is checked. `superseded` means a
+     *          later swap started while this one was warming and won; nothing
+     *          was flipped and the caller's own race guard should already agree.
      */
-    swapVintage(counties2) {
+    async swapVintage(counties2, { colors = null, timeoutMs = swapTimeoutMs } = {}) {
       const nextTiled = !!(counties2 && counties2.tiled);
       if (nextTiled !== tiled) {
         throw new Error('[sfsa/county] swapVintage cannot cross geometry paths: '
@@ -1067,42 +1575,141 @@ export function addCountyLayers(map, counties, {
           + ' source and was handed a ' + (nextTiled ? 'tiled' : 'TopoJSON')
           + ' result. Dispose the handle and call addCountyLayers() again.');
       }
+      if (colors) lastColors = colors;
 
-      map.removeFeatureState(sourceRef);
-      hoverId = null;
-      pendingColors = null;
-      if (raf) { cancelRAF(raf); raf = 0; }
-
-      handle.counties = counties2;
-      if (tiled) {
-        // setUrl(), not setTiles(): the source was declared with `url`, and
-        // loadTileJson prefers `url` whenever it is present — so setTiles()
-        // would leave a source whose template came from one archive and whose
-        // zoom range came from another. setUrl() aborts any TileJSON request
-        // already in flight, re-resolves through the protocol, and calls
-        // TileManager.clearTiles(), which drops the in-view tiles AND the
-        // out-of-view cache. One call re-points both source-layers, because
-        // they are two layers of one archive.
-        map.getSource(sourceId).setUrl(archiveRef(counties2.tiles.url));
-      } else {
-        map.getSource(sourceId).setData(counties2.fc);
-        map.getSource(stateSourceId).setData({
+      if (!tiled) {
+        const s = front();
+        hoverId = null;
+        pendingColors = null;
+        if (raf) { cancelRAF(raf); raf = 0; }
+        s.counties = counties2;
+        map.getSource(s.sourceId).setData(counties2.fc);
+        map.getSource(s.stateSourceId).setData({
           type: 'Feature', geometry: counties2.statesMesh, properties: {},
         });
+        // A county that does not exist in the new vintage cannot stay selected.
+        if (selectedId && !counties2.index.has(selectedId)) selectedId = null;
+        s.applySelection(selectedId);
+        s.applyState(lastColors, null);
+        return { flipped: true, key: s.key, timedOut: false, reused: false,
+          superseded: false };
       }
 
-      // A county that does not exist in the new vintage cannot stay selected —
-      // its ring would hang over whatever polygon now covers that ground.
-      if (selectedId && !counties2.index.has(selectedId)) handle.setSelected(null);
+      const seq = (swapSeq += 1);
+      const key = stackKeyOf(counties2);
+      if (front().key === key) {
+        // Already on screen. Not a no-op: the caller may have handed us new
+        // colours for it, and a sidecar object worth adopting.
+        front().counties = counties2;
+        if (colors) { pendingColors = colors; if (!raf) raf = rAF(flushColors); }
+        return { flipped: false, key, timedOut: false, reused: true,
+          superseded: false };
+      }
+
+      const reused = stacks.some((s) => s.key === key);
+      const target = ensureStack(counties2);
+      incoming = target;
+      // TRIM NOW, not after the flip. A resident stack is a stack requesting
+      // tiles for every camera move, so the cap has to mean something while a
+      // swap is in flight and not only once it has landed. trim() cannot touch
+      // the front or the arriving archive, so what goes is the previously
+      // retired one — which the flip was about to retire anyway.
+      touch(target);
+      // Everything the reader must not see arrive late: the choropleth, and the
+      // ring on a county this authority still has.
+      target.applyState(lastColors, null);
+      target.applySelection(selectedId);
+
+      const ok = await waitDrawable(target, timeoutMs);
+
+      if (seq !== swapSeq) {
+        // A later swap owns the map now. Leave the stack resident — it is warm,
+        // and the reader may well come back to it — and let promote() decide
+        // whether the cap can afford it.
+        if (incoming === target) incoming = null;
+        return { flipped: false, key, timedOut: !ok, reused, superseded: true };
+      }
+      if (disposed || !target.alive) {
+        incoming = null;
+        return { flipped: false, key, timedOut: !ok, reused, superseded: true };
+      }
+
+      /* ── THE FLIP ─────────────────────────────────────────────────────────
+         One task, zero-duration transitions, and the reveal BEFORE the retire:
+         two paint properties on one layer never land in different frames, but
+         the order still says what is meant — at no instant is there nothing to
+         draw. */
+      target.show(true);
+      for (const s of stacks) if (s !== target) s.show(false);
+      // The hover halo belongs to the geometry it was measured on: the county
+      // under the cursor is a different polygon now, and the next mousemove is
+      // what says which.
+      hoverId = null;
+      incoming = null;
+      promote(target);
+      if (!ok) {
+        console.warn('[sfsa/county] swapVintage: ' + key + ' was not drawable '
+          + 'within ' + timeoutMs + 'ms — flipped to it anyway, so the reader '
+          + 'gets the county set they asked for. The first frame may be '
+          + 'incomplete; `timedOut` is true on the result.');
+      }
+      return { flipped: true, key, timedOut: !ok, reused, superseded: false };
+    },
+
+    /**
+     * Load another archive's geometry WITHOUT showing it, so a later
+     * swapVintage() to it is a paint property and nothing else.
+     *
+     * This is the "immediate" half of the fix, and it is the app's to time. The
+     * signal is intent — a pointer entering the button that would switch
+     * datasets, a control taking focus — because that is the half-second before
+     * the click, and it is exactly the half-second the archive needs.
+     *
+     * Costs one archive's tiles for the current view, and the stack counts
+     * against `buffers`, so warming a third archive under the default cap
+     * retires the coldest one. Failures are the caller's to swallow: a warm-up
+     * that did not happen costs a slower swap and nothing else.
+     *
+     * @param {object} counties2 a loadCountyIndex() result
+     * @param {{timeoutMs?: number}} [opts]
+     * @returns {Promise<{key: string, drawable: boolean, reused: boolean}>}
+     */
+    async warmGeometry(counties2, { timeoutMs = swapTimeoutMs } = {}) {
+      if (!tiled) {
+        throw new Error('[sfsa/county] warmGeometry is a vector-tile mechanism; '
+          + 'this handle owns a geojson source, where setData() replaces the '
+          + 'geometry in place and there is nothing to warm.');
+      }
+      const key = stackKeyOf(counties2);
+      if (front().key === key) {
+        return { key, drawable: true, reused: true };
+      }
+      const reused = stacks.some((s) => s.key === key);
+      const target = ensureStack(counties2);
+      // Before the wait, for the same reason as in swapVintage: the cap is a
+      // promise about how many archives are pulling tiles, and it would be an
+      // empty one if it only held at rest. `touch` also puts the warm-up out of
+      // its own trim's reach — a new stack lands at the cold TAIL of the MRU
+      // list, so warming with the cap full used to dispose the very archive it
+      // had just fetched.
+      touch(target);
+      // Warmed stacks carry the current picture too: it costs one pass over the
+      // colours now, and it means a swap has nothing left to do but flip.
+      target.applyState(lastColors, null);
+      target.applySelection(selectedId);
+      const drawable = await waitDrawable(target, timeoutMs);
+      return { key, drawable, reused };
     },
 
     /** @param {string|null} id */
     setHover(id) {
       const next = (id == null) ? null : String(id);
       if (next === hoverId) return;
-      if (hoverId) map.setFeatureState(featureRef(hoverId), { hover: false });
+      if (disposed) { hoverId = next; return; }
+      const s = front();
+      if (hoverId) map.setFeatureState(s.featureRef(hoverId), { hover: false });
       hoverId = next;
-      if (hoverId) map.setFeatureState(featureRef(hoverId), { hover: true });
+      if (hoverId) map.setFeatureState(s.featureRef(hoverId), { hover: true });
     },
 
     /** @returns {string|null} */
@@ -1111,13 +1718,18 @@ export function addCountyLayers(map, counties, {
     /**
      * Selection is filter-driven rather than feature-state-driven so it
      * survives a recolor's feature-state wipe untouched.
+     *
+     * Applied to EVERY resident stack, not only the one on screen: a buffer
+     * that arrived without the ring would draw the county unringed for the
+     * frame after a flip, and the ring is how a reader knows which county the
+     * card is about.
+     *
      * @param {string|null} id
      */
     setSelected(id) {
       selectedId = (id == null) ? null : String(id);
-      const f = ['==', ['get', 'id'], selectedId ?? NO_SELECTION];
-      map.setFilter(LAYER.selectedCasing, f);
-      map.setFilter(LAYER.selected, f);
+      if (disposed) return;
+      for (const s of stacks) s.applySelection(selectedId);
     },
 
     /** @returns {string|null} */
@@ -1128,18 +1740,12 @@ export function addCountyLayers(map, counties, {
      * wire it to core's initThemeToggle({ onChange }). MapLibre resolves paint
      * values in the GL renderer, not the CSS engine, so a theme toggle that
      * only swaps `data-theme` leaves the whole map painted in the old palette.
+     *
+     * Every resident stack, because a retired one is a stack the reader can be
+     * shown again with one click.
      */
     applyThemePaints() {
-      map.setPaintProperty(LAYER.fill, 'fill-color', fillColorExpr(noDataColor));
-      const line = countyLinePaint();
-      map.setPaintProperty(LAYER.line, 'line-color', line['line-color']);
-      map.setPaintProperty(LAYER.line, 'line-width', line['line-width']);
-      map.setPaintProperty(LAYER.hover, 'line-color', hoverPaint()['line-color']);
-      map.setPaintProperty(LAYER.stateLine, 'line-color', statePaint()['line-color']);
-      const casing = casingPaint();
-      map.setPaintProperty(LAYER.selectedCasing, 'line-color', casing['line-color']);
-      map.setPaintProperty(LAYER.selectedCasing, 'line-width', casing['line-width']);
-      map.setPaintProperty(LAYER.selected, 'line-color', ringPaint()['line-color']);
+      for (const s of stacks) s.applyPaints();
       // The blank style's background layer is token-derived too, and it is the
       // canvas the whole composite sits on — repaint it here rather than
       // making every app remember a second theme hook.
@@ -1148,19 +1754,13 @@ export function addCountyLayers(map, counties, {
       }
     },
 
-    /** Remove every layer and source this handle added. */
+    /** Remove every layer and source this handle added, on every stack. */
     dispose() {
       disposed = true;
       if (raf) { cancelRAF(raf); raf = 0; }
       pendingColors = null;
-      for (const id of handle.layerIds) {
-        if (map.getLayer(id)) map.removeLayer(id);
-      }
-      if (map.getSource(sourceId)) map.removeSource(sourceId);
-      // On the tiled path stateSourceId IS sourceId, so the guard above has
-      // already taken it and this is a no-op. Deliberately not branched: the
-      // guard is the branch.
-      if (map.getSource(stateSourceId)) map.removeSource(stateSourceId);
+      incoming = null;
+      while (stacks.length) stacks.pop().dispose();
     },
   };
 
@@ -1183,6 +1783,13 @@ const TOOLTIP_OFFSET = 14;   // px from the cursor, matching the house tooltip
  * layer-scoped listeners: layer handlers can be left detached when a style is
  * swapped, while the map-level handler is stable.
  *
+ * WHICH LAYER IT QUERIES IS RE-ASKED ON EVERY MOVE, not captured at init. On
+ * the tiled path a swap changes the front stack's ids, and a retired stack is
+ * transparent rather than hidden — so it still answers
+ * queryRenderedFeatures(). A tooltip holding the id it was built with would go
+ * on naming counties from the archive the reader stopped looking at, which is
+ * a tooltip that is right about the cursor and wrong about the map.
+ *
  * @param {any} map
  * @param {object} handle the addCountyLayers() handle
  * @param {{render?: (feature: object, id: string) => (object|string),
@@ -1191,10 +1798,12 @@ const TOOLTIP_OFFSET = 14;   // px from the cursor, matching the house tooltip
  *        render returns `{name, sub, val}` (each escaped for you) or an HTML
  *        STRING, which is inserted as-is — app-authored markup only, exactly
  *        like ui/help.js. There is no sanitizer in this kit.
+ *        layerId pins the query to one layer; omit it (the normal case) and it
+ *        follows `handle.layers.fill`.
  * @returns {{dispose: () => void}}
  */
 export function initCountyTooltip(map, handle, {
-  render, element, onClick, layerId = LAYER.fill,
+  render, element, onClick, layerId = null,
 } = {}) {
   const created = !element;
   const el = element || document.createElement('div');
@@ -1213,8 +1822,9 @@ export function initCountyTooltip(map, handle, {
   let touching = false;
 
   function featureAt(point) {
-    if (!map.getLayer(layerId)) return null;
-    const hits = map.queryRenderedFeatures(point, { layers: [layerId] });
+    const layer = layerId || handle.layers.fill;
+    if (!map.getLayer(layer)) return null;
+    const hits = map.queryRenderedFeatures(point, { layers: [layer] });
     return hits && hits[0] ? hits[0] : null;
   }
 
