@@ -200,10 +200,30 @@ const laid = await page.evaluate(async ({ county }) => {
   handle.recolor(new Map([[county, 'rgb(1, 2, 3)']]));
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-  const transitions = handle.layerIds.map((id) => {
+  // Every -transition declared in the stack, with the value of the property it
+  // governs — which is what says whether a transition sits on a data-driven
+  // value (§ 2b below).
+  const transitions = [];
+  for (const id of handle.layerIds) {
     const L = map.getStyle().layers.find((l) => l.id === id);
-    const prop = L.type === 'fill' ? 'fill-opacity-transition' : 'line-opacity-transition';
-    return L.paint[prop] || null;
+    for (const key of Object.keys(L.paint || {})) {
+      if (!key.endsWith('-transition')) continue;
+      const prop = key.slice(0, -'-transition'.length);
+      transitions.push({
+        layer: id,
+        prop,
+        duration: (L.paint[key] || {}).duration,
+        // An ARRAY is an expression; a number or a string is a constant.
+        governsExpression: Array.isArray(L.paint[prop]),
+      });
+    }
+  }
+  // Which property hides each layer, and whether the value it flips between is
+  // data-driven. The hover layer's line-opacity must be left alone.
+  const hidden = handle.layerIds.map((id) => {
+    const L = map.getStyle().layers.find((l) => l.id === id);
+    return { id, type: L.type, keys: Object.keys(L.paint || {}).sort(),
+      lineOpacityIsExpression: Array.isArray((L.paint || {})['line-opacity']) };
   });
 
   return {
@@ -213,6 +233,7 @@ const laid = await page.evaluate(async ({ county }) => {
     sourceId: handle.sourceId,
     geometry: handle.geometry(),
     transitions,
+    hidden,
     minzoom: live.minzoom, maxzoom: live.maxzoom,
     hasTileBounds: !!live.tileBounds,
     vectorLayerIds: live.vectorLayerIds,
@@ -263,11 +284,25 @@ check('both selection filters compare [get, id] — the PROPERTY, never [id]',
     const f = laid.specs[id].filter;
     return Array.isArray(f) && f[0] === '==' && Array.isArray(f[1]) && f[1][0] === 'get' && f[1][1] === 'id';
   }), JSON.stringify(laid.specs[laid.layers.selected].filter));
-check('EVERY opacity property declares a ZERO-duration transition — the spec '
-  + 'default of 300ms would cross-fade the flip, showing two archives at once',
+check('EVERY layer that gets hidden declares a ZERO-duration transition on the '
+  + 'property that hides it — the spec default of 300ms would cross-fade the '
+  + 'flip, showing two archives at once',
   laid.transitions.length === 6
   && laid.transitions.every((t) => t && t.duration === 0),
   JSON.stringify(laid.transitions));
+check('NOT ONE TRANSITION SITS ON A DATA-DRIVEN VALUE. Setting a feature-state '
+  + 'expression back onto a property that carries a transition leaves its paint '
+  + 'binder holding a value whose `expression` has no `evaluate`, and the next '
+  + 'feature-state change throws inside a render — an uncaught page error, not a '
+  + 'rejected promise. This shipped once, in v0.4.0',
+  laid.transitions.every((t) => t.governsExpression === false),
+  JSON.stringify(laid.transitions.filter((t) => t.governsExpression)));
+check('...and the layer whose opacity IS data-driven — the hover halo — is '
+  + 'hidden by line-width instead, so nothing ever flips that expression',
+  laid.hidden.some((l) => /county-hover/.test(l.id) && l.lineOpacityIsExpression
+    && l.keys.includes('line-width-transition')
+    && !l.keys.includes('line-opacity-transition')),
+  JSON.stringify(laid.hidden.filter((l) => /county-hover/.test(l.id))));
 check('handle.featureRef() carries source, sourceLayer and a STRING id',
   laid.featureRef.source === laid.sourceId && laid.featureRef.sourceLayer === 'counties'
   && laid.featureRef.id === COUNTY, JSON.stringify(laid.featureRef));

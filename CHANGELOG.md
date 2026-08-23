@@ -10,6 +10,47 @@ Releases are immutable directories: `vX.Y.Z/` is a byte-copy snapshot with a
 `MANIFEST.sha256`, re-verified by CI on every run. A bad release gets a new
 patch version, never an edit.
 
+## [0.4.1] — 2026-08-23
+
+One fix, on the tiled county path, and it is a fix to v0.4.0's own new code:
+**hiding a retired layer stack must not touch a data-driven paint property.** No
+API, selector, token or default changed — a drop-in bump from 0.4.0, and a
+necessary one for any consumer using the buffered swap.
+
+### Fixed
+
+- **`TypeError: this.expression.evaluate is not a function`, from inside a
+  render.** v0.4.0 hid every layer of a retired stack by setting its opacity to
+  zero, and the hover layer's `line-opacity` is not a number — it is
+  `['case', ['boolean', ['feature-state','hover'], false], 1, 0]`, because the
+  halo is drawn by feature state. Flipping that property between the expression
+  and `0`, while the zero-duration transition v0.4.0 declares on it is in force,
+  leaves MapLibre's paint binder for the property holding a value whose
+  `expression` has no `evaluate`. The **next feature-state change** — the next
+  mouse move over a county, or the next `recolor()` — then throws inside
+  `updatePaintArray`, which is inside a render: an uncaught page error, not a
+  rejected promise, so whatever transition it belonged to simply stops half-way.
+
+  Found in lfp-explorer's CI, which hovers and swaps closer together than a
+  developer's machine does — a view switch left the app on the outgoing view with
+  four cascading failures behind one page error — then reduced to forty lines. The
+  reduction is what made it actionable, and it isolates the two ingredients:
+
+  | what is flipped | transition declared | result |
+  | --- | --- | --- |
+  | `line-opacity` (data-driven) | yes | **throws, every round** |
+  | `line-opacity` (data-driven) | no | clean |
+  | `line-width` (a constant) | yes | clean |
+
+  So the hover layer is now hidden by `line-width` — a plain number in both
+  states — and its `line-opacity` expression is never written again. Every other
+  layer in the stack hides by an opacity that was already a constant.
+
+  Two assertions in `tools/check-tiled.mjs` (81 now) hold the invariant rather
+  than the symptom: **no transition in the stack governs an expression**, and
+  the one layer whose opacity IS data-driven is hidden by width. Reverting
+  either fails both.
+
 ## [0.4.0] — 2026-08-23
 
 **Changing county authority no longer shows the reader a hole.** One change, on

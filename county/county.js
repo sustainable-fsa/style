@@ -1,12 +1,12 @@
 /* ============================================================================
-   Sustainable FSA house-style kit · county/county.js · v0.4.0
+   Sustainable FSA house-style kit · county/county.js · v0.4.1
    The FSA county composite: vintage selection, geometry decode, MapLibre
    layers, hover/selection state, and the pointer tooltip.
 
    ES module, no build step. Import it pinned to a release:
 
      import { loadCounties, addCountyLayers, vintageForYear }
-       from 'https://sustainable-fsa.com/style/v0.4.0/county/county.js';
+       from 'https://sustainable-fsa.com/style/v0.4.1/county/county.js';
 
    ==========================================================================
    TWO GEOMETRY PATHS, ONE LAYER CONTRACT
@@ -20,7 +20,7 @@
      TopoJSON (v0.1.0+)   loadCounties(year)      → a GeoJSON source
      Vector tiles (v0.3.0) loadCountyIndex(url)   → a PMTiles vector source
 
-   ONE THING IS NOT IDENTICAL, from v0.4.0: the layer ID STRINGS. The tiled
+   ONE THING IS NOT IDENTICAL, from v0.4.1: the layer ID STRINGS. The tiled
    path holds more than one archive's geometry at a time — that is what makes a
    change of authority arrive without a blank — so its layers carry a slot
    suffix and the six canonical ids belong to the geojson path alone. Read ids
@@ -686,7 +686,7 @@ export function countyCentroid(feature) {
    sits above the state mesh so a selected county on a state line still reads
    as selected.
 
-   ── SIX LAYERS PER STACK, AND MORE THAN ONE STACK (v0.4.0) ─────────────────
+   ── SIX LAYERS PER STACK, AND MORE THAN ONE STACK (v0.4.1) ─────────────────
    Those six ids used to be the whole story. On the tiled path they are now the
    six ids of ONE STACK, a stack is one archive's geometry, and the map holds
    more than one — because re-pointing a single vector source cannot change
@@ -845,7 +845,7 @@ export const GEOMETRY_BUFFERS = 2;
  *
  * It flips on timeout rather than giving up: the reader asked for a different
  * county set, and leaving the old one on screen forever is a worse answer than
- * the pre-v0.4.0 blank. `swapVintage()` reports it as `timedOut`, the same
+ * the pre-v0.4.1 blank. `swapVintage()` reports it as `timedOut`, the same
  * shape `captureCompositeMap()` uses for the same kind of ceiling — check it.
  */
 export const SWAP_TIMEOUT_MS = 8000;
@@ -922,16 +922,45 @@ export function addCountyLayers(map, counties, {
   }
 
   /* ── Showing and hiding a whole stack ─────────────────────────────────────
-     ONE property per layer, and it is opacity rather than visibility for the
-     reason in § THREE FACTS: a hidden layer's source is never updated, so a
+     ONE property per layer, and it is a paint value rather than `visibility` for
+     the reason in § THREE FACTS: a hidden layer's source is never updated, so a
      hidden buffer would not be warm and the flip would blank exactly as before.
+     A layer at zero opacity — or a line at zero WIDTH — is not hidden, and goes
+     on loading its tiles.
 
-     `shownOpacity` is a FUNCTION and not a constant 1 because the hover layer's
-     opacity is an expression — the halo is drawn by feature state — and
-     restoring it as `1` would light up every county's hover stroke at once. */
-  const opacityProp = (role) => (role === 'fill' ? 'fill-opacity' : 'line-opacity');
-  const shownOpacity = (role) => (role === 'hover'
-    ? hoverPaint()['line-opacity'] : 1);
+     WHICH property, per role, is not a detail. Two rules, and the second one
+     cost a CI failure:
+
+       1. NEVER FLIP A DATA-DRIVEN PROPERTY. The hover layer's `line-opacity` is
+          `['case', ['boolean', ['feature-state','hover'], …]]` — the halo is
+          drawn by feature state — so this stack hides it by `line-width`, which
+          is a plain number in both states. Every other opacity here is a
+          constant, and safe.
+       2. NEVER DECLARE A TRANSITION ON A DATA-DRIVEN PROPERTY. Doing both at
+          once is fatal, and nothing says so: setting a feature-state expression
+          back onto a property that carries a zero-duration transition leaves its
+          paint binder holding a value whose `expression` has no `evaluate`, and
+          the NEXT feature-state change throws
+
+            TypeError: this.expression.evaluate is not a function
+                at updatePaintArray → updatePaintArrays
+
+          from inside a render — an uncaught page error rather than a rejected
+          promise, so the transition it belonged to simply stops half-done.
+
+     Found in lfp-explorer's CI, which hovers and swaps closer together than a
+     developer's machine does, and then reduced to forty lines: flipping
+     `line-opacity` between the expression and `0` throws ONLY with the
+     transition declared, and flipping `line-width` never throws. Hence a table
+     rather than one property for every role. */
+  const hideProp = (role) => {
+    if (role === 'fill') return 'fill-opacity';
+    // The one data-driven opacity in the stack. Hide the stroke, not the
+    // expression that decides which county wears it.
+    if (role === 'hover') return 'line-width';
+    return 'line-opacity';
+  };
+  const shownValue = (role) => (role === 'hover' ? HOVER_WIDTH : 1);
 
   /* ── Handle-level state ───────────────────────────────────────────────────
      What OUTLIVES a stack: the selection, the hover, and the last colours the
@@ -1124,8 +1153,8 @@ export function addCountyLayers(map, counties, {
     // internally.
     const anchor = anchorFor();
     const dim = (role) => ({
-      [opacityProp(role)]: visible ? shownOpacity(role) : 0,
-      [opacityProp(role) + '-transition']: NO_TRANSITION,
+      [hideProp(role)]: visible ? shownValue(role) : 0,
+      [hideProp(role) + '-transition']: NO_TRANSITION,
     });
     const selFilter = ['==', ['get', 'id'],
       (selectedId != null && c.index.has(selectedId)) ? selectedId : NO_SELECTION];
@@ -1203,8 +1232,8 @@ export function addCountyLayers(map, counties, {
       show(on2) {
         stack.shown = !!on2;
         for (const role of ROLES) {
-          map.setPaintProperty(stack.layers[role], opacityProp(role),
-            on2 ? shownOpacity(role) : 0);
+          map.setPaintProperty(stack.layers[role], hideProp(role),
+            on2 ? shownValue(role) : 0);
         }
       },
 
@@ -1216,6 +1245,9 @@ export function addCountyLayers(map, counties, {
         const line = countyLinePaint();
         map.setPaintProperty(stack.layers.line, 'line-color', line['line-color']);
         map.setPaintProperty(stack.layers.line, 'line-width', line['line-width']);
+        // line-COLOR only. The hover layer's line-opacity is the feature-state
+        // expression, and re-setting it is the one thing that breaks — see
+        // hideProp() above.
         map.setPaintProperty(stack.layers.hover, 'line-color',
           hoverPaint()['line-color']);
         map.setPaintProperty(stack.layers.stateLine, 'line-color',
@@ -1227,8 +1259,9 @@ export function addCountyLayers(map, counties, {
           casing['line-width']);
         map.setPaintProperty(stack.layers.selected, 'line-color',
           ringPaint()['line-color']);
-        // hoverPaint() carries a line-opacity, and re-applying it to a RETIRED
-        // stack would light it up behind the front one.
+        // The widths and colours above are the SHOWN values, so re-assert
+        // whether this stack is the one being shown — otherwise a theme change
+        // reveals a retired stack behind the front one.
         stack.show(stack.shown);
       },
 
