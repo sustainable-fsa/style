@@ -377,6 +377,81 @@ check('...and it is at least reported as an error event naming sourceLayer',
 check('a layer naming a source-layer the archive does not have is LOUD',
   traps.errs.some((m) => /counties-typo/.test(m)), JSON.stringify(traps.errs.slice(0, 4)));
 
+/* ── 5b. AN ABORTED TILE REQUEST IS SILENT ───────────────────────────────────
+   MapLibre cancels tile requests it no longer wants, and every one of those
+   cancellations used to reach the console as a bare "Error" — because an
+   aborted fetch can reject with `TypeError: Failed to fetch` and MapLibre's
+   abort test is `err.name === 'AbortError'` and nothing else. The symptom was a
+   consumer's console-clean gate failing on ordinary map interaction.
+
+   This drives the two cancellation paths that actually occur: re-pointing the
+   source while tiles are in flight (setUrl → clearTiles) and removing a map
+   with tiles outstanding. Both must be silent, and a REAL failure must still
+   be loud — which the negative control below checks by pointing a source at an
+   archive that does not exist. */
+const aborts = await page.evaluate(async ({ a, b }) => {
+  const errs = [];
+  const onErr = (e) => errs.push(String(e && e.error && e.error.name) + ': '
+    + String(e && e.error && e.error.message).slice(0, 80));
+
+  // (a) Swap the archive out from under in-flight requests, repeatedly.
+  const map = new window.maplibregl.Map({
+    container: document.createElement('div'),
+    style: { version: 8, sources: {}, layers: [] },
+    center: [2.4, -0.85], zoom: 9, attributionControl: false,
+  });
+  Object.assign(map.getContainer().style,
+    { position: 'absolute', left: '-9999px', width: '800px', height: '600px' });
+  document.body.appendChild(map.getContainer());
+  await new Promise((r) => map.on('load', r));
+  map.on('error', onErr);
+  map.addSource('s', {
+    type: 'vector', url: 'pmtiles://' + a, promoteId: { counties: 'id' },
+  });
+  map.addLayer({ id: 'l', type: 'fill', source: 's', 'source-layer': 'counties',
+    paint: { 'fill-color': '#123456' } });
+  for (const url of [b, a, b]) {
+    await new Promise((r) => setTimeout(r, 120));   // let requests get going
+    map.getSource('s').setUrl('pmtiles://' + url);
+  }
+  await new Promise((r) => setTimeout(r, 1500));
+  const afterSwaps = errs.length;
+
+  // (b) Remove the map with tiles outstanding.
+  map.jumpTo({ center: [-1.75, 2.36], zoom: 11 });
+  await new Promise((r) => setTimeout(r, 100));
+  map.remove();
+  await new Promise((r) => setTimeout(r, 1200));
+  const afterRemove = errs.length;
+
+  // (c) NEGATIVE CONTROL: a real failure must still be reported.
+  const m2 = new window.maplibregl.Map({
+    container: document.createElement('div'),
+    style: { version: 8, sources: {}, layers: [] },
+    center: [0, 0], zoom: 4, attributionControl: false,
+  });
+  Object.assign(m2.getContainer().style,
+    { position: 'absolute', left: '-9999px', width: '400px', height: '300px' });
+  document.body.appendChild(m2.getContainer());
+  await new Promise((r) => m2.on('load', r));
+  const realErrs = [];
+  m2.on('error', (e) => realErrs.push(String(e && e.error && e.error.message).slice(0, 90)));
+  m2.addSource('bad', { type: 'vector', url: 'pmtiles://' + a.replace('.pmtiles', '-does-not-exist.pmtiles') });
+  await new Promise((r) => setTimeout(r, 2500));
+  m2.remove();
+
+  return { afterSwaps, afterRemove, errs: errs.slice(0, 4), realErrs: realErrs.slice(0, 2) };
+}, { a: TILES + A.key + '.pmtiles', b: TILES + B.key + '.pmtiles' });
+
+check('re-pointing a vector source while tiles are in flight aborts them '
+  + 'SILENTLY — no error event, three swaps deep',
+  aborts.afterSwaps === 0, JSON.stringify(aborts.errs));
+check('removing a map with tiles outstanding is silent too',
+  aborts.afterRemove === 0, JSON.stringify(aborts.errs));
+check('...and a REAL failure is still loud: an archive that does not exist '
+  + 'reports, so the fix narrows what is swallowed to actual aborts',
+  aborts.realErrs.length > 0, JSON.stringify(aborts.realErrs));
+
 /* ── 6. THE NO-REGRESSION HALF ───────────────────────────────────────────────
    The release claims to be additive: an app that changes nothing must render
    exactly what it rendered on v0.2.1. That claim is only worth as much as this
@@ -532,11 +607,21 @@ check('switching transport at runtime tears the composite down and re-adds it, '
   switched.ok === true && /topojson/.test(switched.note), JSON.stringify(switched.note));
 
 /* ── 8. Nothing complained ───────────────────────────────────────────────── */
-// The trap section provokes two error EVENTS on purpose, and they are absorbed
-// by the 'error' listener it installs — so they never reach the console.
-// Anything arriving here is a real defect.
-check('no console errors and no uncaught exceptions', consoleErrors.length === 0,
-  consoleErrors.slice(0, 3).join(' | '));
+/* The trap section provokes two error EVENTS on purpose and absorbs them with
+   its own 'error' listener, so those never reach the console. The abort
+   section's NEGATIVE CONTROL does reach it: pointing a source at an archive
+   that does not exist is a real 404, and the browser logs the failed request
+   whatever any listener does. That one line is the evidence the fix did not
+   over-reach, so it is named and allowed here rather than being dodged by not
+   testing for it. Everything else is a defect. */
+const DELIBERATE = /Failed to load resource.*404|does-not-exist\.pmtiles/;
+const unexpected = consoleErrors.filter((m) => !DELIBERATE.test(m));
+check('no console errors beyond the one the negative control provokes on purpose',
+  unexpected.length === 0, unexpected.slice(0, 3).join(' | '));
+check('...and that deliberate 404 DID reach the console, so the allowance above '
+  + 'is covering something real rather than nothing',
+  consoleErrors.some((m) => DELIBERATE.test(m)),
+  JSON.stringify(consoleErrors.slice(0, 2)));
 
 await browser.close();
 server.close();
