@@ -110,8 +110,48 @@ counties silently don't match, and a few match the wrong FSA office.
   `reducedMotion()` gates, removal of `outline: none`, touch targets, `?kbd=off`
   for single-char shortcuts, persisted-state re-validation) are **pre-authorized**
   — apply without asking.
+- **A sidecar names its own archive.** On the tiled county path, resolve
+  `tiles.url` against the sidecar's URL and never compose an archive filename
+  from a tileset key. Composing one freezes the producer's filenames forever;
+  resolving lets them rename or content-hash with no release on either side.
+- **`counties.index` holds records, not Features, on the tiled path.** There is
+  no client-side geometry to reach for. `countyCentroid()` reads what it needs
+  out of either shape and gives the same answer for both, so nothing else should
+  be looking.
+- **Which tileset a dataset belongs on is the APP's policy, not the kit's.** The
+  kit ships `BOUNDARY_INDEX_URLS` for the two FSA vintages because "the vintage
+  follows the program year" is a kit rule. Every other authority — the LFP
+  determination boundaries, the annual Census vintages — is a fact about a
+  dataset, and substituting one for another is a wrong map. Pass the sidecar URL
+  in.
 
 ## Technical steps
+
+### Geometry transport (only if you want the tiled county path)
+
+Three edits, and an app on the TopoJSON path makes none of them:
+
+1. One more classic script, before your app module:
+   ```html
+   <script src="https://sustainable-fsa.com/style/vendor/pmtiles-4.5.0/pmtiles.js"></script>
+   ```
+   You no longer need `topojson-client` if the tiled path is the only one you use.
+2. One CSP origin, on `connect-src` and **nowhere else**:
+   ```
+   connect-src 'self' https://sustainable-fsa.com https://data.sustainable-fsa.com;
+   ```
+   Do **not** widen `worker-src` — that is the wrong reflex. MapLibre 5 runs a
+   registered protocol handler on the main thread (the worker finds no `pmtiles`
+   handler in its own registry and forwards the request back), so the range
+   fetches are ordinary document-scoped fetches. `worker-src` stays `blob:`.
+   The anti-flash `sha256` does not change: adding script tags after it is safe.
+3. Load through `loadCountyIndex()` instead of `loadCounties()`. For a
+   vintage-driven app that is one line —
+   `loadCountyIndex(BOUNDARY_INDEX_URLS[vintageForYear(year)])` — and for an app
+   choosing geometry per dataset it is a sidecar URL you build yourself.
+
+Everything downstream is unchanged: same six layers, same paint, same handle,
+same `counties.index` / `.names` / `countyCentroid()`.
 
 **Develop against root-absolute paths, release against versioned URLs.** Serve
 the whole workspace (`python3 -m http.server 8000 -d …/sustainable-fsa`) and
@@ -167,6 +207,35 @@ carries a kit version (`/style/vendor/maplibre-gl-5.18.0/…`).
 ## Gotchas
 
 Each of these costs an afternoon the first time.
+
+- **On the tiled county path, route every feature-state call through
+  `handle.featureRef(id)` — or it silently does nothing.** `setFeatureState`,
+  `removeFeatureState` and `getFeatureState` all need `sourceLayer` on a vector
+  source, and MapLibre **does not throw** without it: it fires an error event and
+  returns, so an app with no `error` listener gets a console line and a no-op,
+  an app with one gets silence, and `getFeatureState()` answers `undefined`.
+  What you see is a completely grey choropleth. `handle.featureRef(id)` builds
+  the right object for either transport and `handle.sourceRef()` is the
+  whole-layer wipe form. **Fix your verification harness first**: "every county
+  is `undefined`" reads exactly like "nothing painted yet", so that is where
+  this hides longest.
+- **Re-cage, don't just re-fit.** If your geometry's extent can change after
+  boot, four things need re-pointing and only three have a method:
+  `fitCtl.setBounds()`, `zoomFloor.refresh()`, `fitDefault()` — and then
+  `map.setMaxBounds(padBounds(next, MAX_BOUNDS_PAD_DEG))`. Nothing re-cages for
+  you. While every extent you load is the same shape this omission is invisible;
+  the moment a composite arrives in a different coordinate space the cage is
+  around the wrong region and nothing on screen says so. The kit's own demo had
+  this bug until v0.3.0.
+- **`swapVintage()` will not cross transports.** A layer's source type and its
+  `source-layer` are fixed when the source is created, so there is nothing to
+  swap. `handle.dispose()` and `addCountyLayers()` again — and dispose the
+  tooltip too, since it closes over the old handle.
+- **Check `timedOut` on `captureCompositeMap()`.** A poster whose map never went
+  idle is exported as drawn, and on the tiled path "idle" is waiting on network
+  range requests. It is reported rather than thrown because only you know
+  whether a partial poster beats none — but ignoring it means you cannot tell a
+  good export from a bad one. Raise `idleTimeoutMs` for a tiled composite.
 
 - **The CSP `sha256` is per-page, indentation included.** Never copy another
   app's hash. Hash the exact bytes of the first inline `<script>` element of

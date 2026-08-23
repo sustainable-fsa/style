@@ -218,6 +218,18 @@
       </select>
     </div>
 
+    <!-- The GEOMETRY TRANSPORT. Both of county.js's paths draw the same six
+         layers with the same paint, so this control is the only way to see
+         which one is running — and the only way this demo covers the tiled
+         path at all (AGENTS.md §8). -->
+    <div class="demo-control">
+      <label class="control-label" for="demo-geometry">Geometry</label>
+      <select class="demo-select" id="demo-geometry">
+        <option value="topojson" selected>TopoJSON archive</option>
+        <option value="pmtiles">PMTiles vector tiles</option>
+      </select>
+    </div>
+
     <!-- Segmented buttons: aria-pressed IS the styling source of truth. -->
     <div class="seg-btns" role="group" aria-label="County fill">
       <button type="button" class="nav-btn seg-btn" data-fill="groups" aria-pressed="true">Groups</button>
@@ -611,6 +623,9 @@
      it runs after both and after the document has parsed. -->
 <script src="../vendor/maplibre-gl-5.18.0/maplibre-gl.js"></script>
 <script src="../vendor/topojson-client-3.1.0/topojson-client.min.js"></script>
+<!-- The tiled county path. This demo loads BOTH libraries because it offers
+     both paths; a real app loads only the one it uses. -->
+<script src="../vendor/pmtiles-4.5.0/pmtiles.js"></script>
 <script type="module" src="demo.js"></script>
 </body>
 </html>

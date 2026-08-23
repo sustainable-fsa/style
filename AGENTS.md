@@ -28,9 +28,11 @@ from an app. The reasoning behind each rule is in
    reduced-motion via the live gate, touch targets, skip link, `aria-pressed`
    idiom, keyboard twins, `?kbd=off` for single-char shortcuts. The axe
    workflow failing on serious/critical is a hard stop, not a flake to re-run.
-7. **No secrets, no API keys** in this repo — and none needed: there is no
-   basemap, no tile provider, and no font host. No credentials, no `.tfstate`,
-   no private keys.
+7. **No secrets, no API keys** in this repo — and none needed. There is no
+   basemap and no font host, and the one tile origin the kit can reach
+   (`data.sustainable-fsa.com`, the county PMTiles archives — county.js
+   § Vector tiles) is this project's own, public, and CORS-`*`. Nothing here
+   authenticates to anything. No credentials, no `.tfstate`, no private keys.
 8. **The demo is coverage.** New component or API → exercise it in `demo/`, or
    the a11y and HTML gates are auditing nothing.
 9. **Never edit a published `vX.Y.Z/` or `vendor/<lib>-<version>/` directory.**

@@ -481,7 +481,57 @@ check('swapVintage() still uses setData twice and never setUrl',
 check('dispose() still removes both sources', geo.disposedSources === 2,
   `${geo.disposedSources} removed`);
 
-/* ── 7. Nothing complained ───────────────────────────────────────────────── */
+/* ── 7. The demo, on the tiled path ──────────────────────────────────────────
+   The integration test the two groups above cannot be: the real demo page, the
+   real controls, the kit's own map helpers, and a transport SWITCH at runtime —
+   which is the path that has to dispose and re-add rather than swapVintage. */
+await page.goto(base + '/demo/index.html?geometry=pmtiles', { waitUntil: 'domcontentloaded' });
+await page.waitForFunction(
+  () => document.documentElement.dataset.demoReady === '1', null, { timeout: 60000 });
+
+const demo = await page.evaluate(async () => {
+  const map = window.__demoMap || null;
+  const note = document.getElementById('map-note').textContent;
+  const summary = document.getElementById('sr-summary').textContent;
+  const sel = document.getElementById('demo-geometry');
+  const errText = document.querySelector('.demo-error');
+  return {
+    note, summary,
+    selectValue: sel ? sel.value : null,
+    degraded: !!errText,
+    url: location.search,
+  };
+});
+
+check('the demo boots straight into the tiled path from ?geometry=pmtiles',
+  demo.selectValue === 'pmtiles' && demo.degraded === false,
+  `select=${demo.selectValue} degraded=${demo.degraded}`);
+check('its note and screen-reader summary both name the transport',
+  /pmtiles/.test(demo.note) && /pmtiles/.test(demo.summary),
+  JSON.stringify({ note: demo.note, summary: demo.summary }));
+check('the tiled composite really drew in the demo — a county count, not zero',
+  /^3,?\d\d\d counties/.test(demo.note.replace(/^\s+/, '')) || /^\d{4} counties/.test(demo.note),
+  JSON.stringify(demo.note));
+
+// The runtime switch: tiled -> TopoJSON, which must dispose and re-add.
+const switched = await page.evaluate(async () => {
+  const sel = document.getElementById('demo-geometry');
+  sel.value = 'topojson';
+  sel.dispatchEvent(new Event('change'));
+  const t0 = Date.now();
+  while (Date.now() - t0 < 30000) {
+    const note = document.getElementById('map-note').textContent;
+    if (/topojson/.test(note) && !/Loading/.test(note)) return { note, ok: true };
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return { note: document.getElementById('map-note').textContent, ok: false };
+});
+
+check('switching transport at runtime tears the composite down and re-adds it, '
+  + 'landing on the TopoJSON path with a drawn map',
+  switched.ok === true && /topojson/.test(switched.note), JSON.stringify(switched.note));
+
+/* ── 8. Nothing complained ───────────────────────────────────────────────── */
 // The trap section provokes two error EVENTS on purpose, and they are absorbed
 // by the 'error' listener it installs — so they never reach the console.
 // Anything arriving here is a real defect.

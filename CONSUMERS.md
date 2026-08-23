@@ -35,7 +35,7 @@ and they set the shape of every migration below:
 
 | Property | Status | Kit surface it needs |
 |---|---|---|
-| **lfp-explorer** | ✅ **Live on v0.2.0** ([app](https://sustainable-fsa.com/lfp-explorer/)) — the grazing-periods map, moved out of the fsa-normal-grazing-period archive as the seed of the Sustainable FSA Explorer; its controls now sit in the kit's control drawer (`ui/drawer.js`) | everything: theme, core, map, county, ui/* |
+| **lfp-explorer** | ✅ **Live on v0.2.0** ([app](https://sustainable-fsa.com/lfp-explorer/)) — the grazing-periods map, moved out of the fsa-normal-grazing-period archive as the seed of the Sustainable FSA Explorer; its controls now sit in the kit's control drawer (`ui/drawer.js`). **Pilot for v0.3.0's tiled county path** — it draws four interfaces from three disagreeing county authorities, which `BOUNDARY_URLS` cannot express | everything: theme, core, map, county (incl. `loadCountyIndex`), ui/* |
 | **fsa-lfp-eligibility-web** | Next | + categorical legend, dependent controls, control relocation into `.sfsa-drawer` |
 | **fsa-lfp-eligibility** | Next (with the above) | + categorical legend, dependent controls |
 | **fsa-lfp-eligibility-derived** | Likely, with its siblings | + a convention comparator |

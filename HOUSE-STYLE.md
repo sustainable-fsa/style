@@ -512,18 +512,28 @@ re-simplified or corrected, every app tracks it without a release. The kit
 caches both vintages in-memory per session and swaps between them without
 re-fetching.
 
-**`swapVintage` exists because `setData` wipes feature-state.** Hover and
-selection styling ride on `map.setFeatureState`, and re-pointing a GeoJSON
-source at a different vintage silently drops every state entry, so the last
-hovered county keeps its halo forever and the selected county loses its ring.
-Call `removeFeatureState(source)` **before** `setData`, then re-apply — the
-kit's `swapVintage` encapsulates that whole sequence and is the only sanctioned
-way to change vintage.
+**`swapVintage` exists because re-pointing a source does NOT wipe
+feature-state.** This paragraph used to say the opposite, and the opposite is
+wrong: `GeoJSONSource.setData` sets `_data` and forwards it to the worker, and
+never touches the feature-state store — which lives on the tile manager, not on
+the tiles. `VectorTileSource.setUrl` is the same, even though it clears the
+whole tile cache.
+
+State surviving is exactly the problem, and it is what the rest of this
+paragraph always described. State is keyed by county id, so the footprints that
+differ between two vintages keep the OLD vintage's colour, and the last hovered
+county keeps its halo forever. Call `removeFeatureState` **before** re-pointing
+the source, then re-apply — the kit's `swapVintage` encapsulates that whole
+sequence and is the only sanctioned way to change vintage or, on the tiled
+path, authority.
 
 ### Rendering rules
 
-- **Layer order**: county fills → county strokes → state mesh → selection halo →
-  labels. Thin lines above fills, always.
+- **Layer order**: county fills → county strokes → hover outline → state mesh →
+  selection casing → selection ring → labels. Thin lines above fills, always;
+  the selection sits above the state mesh so a selected county on a state line
+  still reads as selected. (`addCountyLayers` builds exactly this, in this
+  order, on both geometry paths — `handle.layerIds` is the list.)
 - **Paints cannot read CSS custom properties.** MapLibre style values are
   resolved by the GL renderer, not the CSS engine, so `var(--accent)` in a paint
   is simply invalid. Resolve tokens with

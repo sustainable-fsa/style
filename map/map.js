@@ -1,12 +1,12 @@
 /* ============================================================================
-   Sustainable FSA house-style kit · map/map.js · v0.2.1
+   Sustainable FSA house-style kit · map/map.js · v0.3.0
    MapLibre GL setup for the basemap-less FSA county composite.
 
    ES module, no build step. Import it pinned to a release:
 
      import { createCompositeMap, addNavigation, addFitControl,
               installZoomFloor, fitDefault, cameraParams, cameraParamsIfDefault }
-       from 'https://sustainable-fsa.com/style/v0.2.1/map/map.js';
+       from 'https://sustainable-fsa.com/style/v0.3.0/map/map.js';
 
    REQUIRES `window.maplibregl` — the vendored UMD build, loaded as a CLASSIC
    script BEFORE the app module:
@@ -121,6 +121,25 @@ const MAP_BG_FALLBACK = '#faf7f2';
    is the authority. */
 export const COMPOSITE_BOUNDS = [[-125.30, 18.55], [-66.90, 49.42]];
 
+/**
+ * The cage padding createCompositeMap() installs, in degrees.
+ *
+ * Named and exported because RE-CAGING IS THE CONSUMER'S JOB and there is no
+ * helper that does it. An app whose geometry extent changes after boot has to
+ * re-point four things — the fit control, the zoom floor, the default-pose
+ * comparison, and the cage — and only the first three have a method:
+ * `fitCtl.setBounds()`, `zoomFloor.refresh()`, `fitDefault()`, and then
+ *
+ *   map.setMaxBounds(padBounds(nextBounds, MAX_BOUNDS_PAD_DEG));
+ *
+ * Forgetting the fourth is invisible while every extent an app loads is the
+ * same shape — which is true of dd17 and dd22, and stops being true the moment
+ * a composite arrives in a different coordinate space (county.js § Vector
+ * tiles). The symptom is not a trapped camera but a cage around the wrong
+ * region entirely, which is worse for being silent.
+ */
+export const MAX_BOUNDS_PAD_DEG = 6;
+
 /** Padding/animation used by every fit in this module. */
 const DEFAULT_FIT_OPTS = { padding: 24, animate: false };
 
@@ -179,7 +198,7 @@ export function blankStyle({ background } = {}) {
  */
 export function createCompositeMap({
   container, bounds = COMPOSITE_BOUNDS, params, fitPadding = 24,
-  maxBoundsPadDeg = 6, background,
+  maxBoundsPadDeg = MAX_BOUNDS_PAD_DEG, background,
 } = {}) {
   const gl = maplibre();
   const fitOpts = { padding: fitPadding, animate: false };
@@ -224,6 +243,7 @@ export function createCompositeMap({
  * @param {number} deg
  * @returns {number[][]}
  */
+
 export function padBounds(bounds, deg) {
   const [[w, s], [e, n]] = bounds;
   return [
